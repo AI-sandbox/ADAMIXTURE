@@ -55,6 +55,11 @@ Includes PyTorch and Ninja for hardware-accelerated execution:
 $ pip install "adamixture[gpu]"
 ```
 
+### Bioconda Installation
+```console
+$ conda install -c conda-forge -c bioconda adamixture
+```
+
 The commands above use the binary wheel when one is available for the Python
 version and platform. Installing directly from a source checkout (for example,
 with `pip install -e .`) requires a local C/Cython build toolchain.
