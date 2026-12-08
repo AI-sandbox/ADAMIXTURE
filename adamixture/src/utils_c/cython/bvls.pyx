@@ -1,9 +1,25 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, initializedcheck=False, cdivision=True
 from cython.parallel import parallel, prange
 from libc.math cimport fabs, sqrt
-from libc.stdlib cimport malloc, free
+from libc.stdlib cimport calloc, malloc, free
+cimport openmp as omp
 
 import numpy as np
+
+# The fused ALS half-steps are plain C (no AVX2 needed), so they are on for every
+# build unless ADAMIXTURE_CPU_FAST=0.
+_FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
+cdef bint _use_fast = _FAST_ENV
+
+
+cpdef bint fast_enabled():
+    return _use_fast
+
+
+cpdef void set_fast(bint enabled):
+    """Selects the fused ALS half-steps (default) or the original NumPy loop."""
+    global _use_fast
+    _use_fast = enabled
 
 # Solve linear system for variable subset
 cdef int solve_subset_ptr(const double* A, const double* b, double* x, int* F, int K, double* aug, int* map_idx) noexcept nogil:
@@ -373,3 +389,226 @@ cpdef void batch_bvls_bpp(double[:, ::1] A_cov, double[:, ::1] B_target, double[
         free(ws)
     if alloc_err:
         raise MemoryError("Out of memory allocating BVLS thread workspace")
+
+
+# ---------------------------------------------------------------- fused ALS
+cdef inline void _als_norm_row(double* q, int K) noexcept nogil:
+    """Clip to [1e-5, 1 - 1e-5] and normalise to sum 1 (as tools.mapQ_d)."""
+    cdef int k
+    cdef double t = 0.0, v
+    for k in range(K):
+        v = q[k]
+        if v < 1e-5:
+            v = 1e-5
+        elif v > 1.0 - 1e-5:
+            v = 1.0 - 1e-5
+        q[k] = v
+        t += v
+    t = 1.0 / t
+    for k in range(K):
+        q[k] *= t
+
+
+cpdef void als_p_step(double[:, ::1] A_cov, const double[:, ::1] C, const double[:, ::1] Z,
+                      const double[::1] w2, double[:, ::1] P,
+                      double[:, ::1] PtWP, double[:, ::1] ZtWP, double lower, double upper):
+    """
+    Fused ALS P half-step over all SNPs j:
+        P[j] = clip(bvls(A_cov, Z[j] @ C), 1e-5, 1 - 1e-5)
+    and the Q half-step statistics PtWP = P^T diag(w2) P, ZtWP = Z^T diag(w2) P.
+    """
+    cdef:
+        int M = P.shape[0]
+        int K = P.shape[1]
+        int L = Z.shape[1]
+        int n_threads = omp.omp_get_max_threads()
+        int j, k, l, t, tid
+        int alloc_err = 0
+        int* err_ptr = &alloc_err
+        size_t acc_stride = <size_t>K * K + <size_t>L * K
+        size_t n_dbl = <size_t>K * (K + 4)
+        size_t ws_bytes = n_dbl * sizeof(double) + <size_t>3 * K * sizeof(int)
+        double[:, ::1] A_inv = np.ascontiguousarray(np.linalg.pinv(A_cov), dtype=np.float64)
+        double* acc_all
+        double* acc
+        void* ws
+        double* aug
+        double* y
+        double* b_subset
+        double* b
+        int* map_idx
+        int* F
+        int* U
+        double* p
+        const double* z
+        double v, wv
+    if M <= 0 or K <= 0:
+        return
+    if n_threads < 1:
+        n_threads = 1
+    acc_all = <double*>calloc(<size_t>n_threads * acc_stride, sizeof(double))
+    if acc_all == NULL:
+        raise MemoryError("als_p_step")
+    with nogil, parallel(num_threads=n_threads):
+        tid = omp.omp_get_thread_num()
+        acc = acc_all + <size_t>tid * acc_stride
+        ws = malloc(ws_bytes)
+        if ws == NULL:
+            err_ptr[0] = 1
+        aug = <double*>ws
+        y = aug + <size_t>K * (K + 1)
+        b_subset = y + K
+        b = b_subset + K
+        map_idx = <int*>(aug + n_dbl)
+        F = map_idx + K
+        U = F + K
+        for j in prange(M, schedule='static'):
+            if ws != NULL:
+                z = &Z[j, 0]
+                p = &P[j, 0]
+                for k in range(K):
+                    v = 0.0
+                    for l in range(L):
+                        v = v + z[l] * C[l, k]
+                    b[k] = v
+                _exact_bvls_bpp_ptr(&A_cov[0, 0], &A_inv[0, 0], b, p, K, aug, map_idx, F, U,
+                                    y, b_subset, lower, upper)
+                for k in range(K):
+                    v = p[k]
+                    if v < 1e-5:
+                        v = 1e-5
+                    elif v > 1.0 - 1e-5:
+                        v = 1.0 - 1e-5
+                    p[k] = v
+                for k in range(K):
+                    wv = p[k] * w2[j]
+                    for l in range(K):
+                        acc[l * K + k] += p[l] * wv
+                    for l in range(L):
+                        acc[<size_t>K * K + l * K + k] += z[l] * wv
+        free(ws)
+    if alloc_err:
+        free(acc_all)
+        raise MemoryError("Out of memory allocating ALS thread workspace")
+    for l in range(K):
+        for k in range(K):
+            v = 0.0
+            for t in range(n_threads):
+                v += acc_all[<size_t>t * acc_stride + l * K + k]
+            PtWP[l, k] = v
+    for l in range(L):
+        for k in range(K):
+            v = 0.0
+            for t in range(n_threads):
+                v += acc_all[<size_t>t * acc_stride + <size_t>K * K + l * K + k]
+            ZtWP[l, k] = v
+    free(acc_all)
+
+
+cpdef double als_q_step(double[:, ::1] A_cov, const double[:, ::1] D, const double[:, ::1] Va,
+                        const double[:, ::1] Q, double[:, ::1] Qn, double[:, ::1] Qx,
+                        double beta, double[:, ::1] QtQ, double[:, ::1] VtQ,
+                        double lower, double upper):
+    """
+    Fused ALS Q half-step over all individuals i:
+        Qn[i] = norm(bvls(A_cov, Va[i] @ D))
+    then the next P half-step's input Qx[i] = norm(Qn[i] + beta (Qn[i] - Q[i]))
+    (Qn itself when beta <= 0) with its statistics QtQ = Qx^T Qx and VtQ = Va^T Qx.
+    Returns rmse(Qn, Q).
+    """
+    cdef:
+        int N = Q.shape[0]
+        int K = Q.shape[1]
+        int L = Va.shape[1]
+        int n_threads = omp.omp_get_max_threads()
+        int i, k, l, t, tid
+        int alloc_err = 0
+        int* err_ptr = &alloc_err
+        size_t acc_stride = <size_t>K * K + <size_t>L * K + 1
+        size_t n_dbl = <size_t>K * (K + 4)
+        size_t ws_bytes = n_dbl * sizeof(double) + <size_t>3 * K * sizeof(int)
+        double[:, ::1] A_inv = np.ascontiguousarray(np.linalg.pinv(A_cov), dtype=np.float64)
+        double* acc_all
+        double* acc
+        void* ws
+        double* aug
+        double* y
+        double* b_subset
+        double* b
+        int* map_idx
+        int* F
+        int* U
+        double* qn
+        double* qx
+        const double* q
+        const double* va
+        double v, d, sq = 0.0
+        bint extrap = beta > 0.0
+    if N <= 0 or K <= 0:
+        return 0.0
+    if n_threads < 1:
+        n_threads = 1
+    acc_all = <double*>calloc(<size_t>n_threads * acc_stride, sizeof(double))
+    if acc_all == NULL:
+        raise MemoryError("als_q_step")
+    with nogil, parallel(num_threads=n_threads):
+        tid = omp.omp_get_thread_num()
+        acc = acc_all + <size_t>tid * acc_stride
+        ws = malloc(ws_bytes)
+        if ws == NULL:
+            err_ptr[0] = 1
+        aug = <double*>ws
+        y = aug + <size_t>K * (K + 1)
+        b_subset = y + K
+        b = b_subset + K
+        map_idx = <int*>(aug + n_dbl)
+        F = map_idx + K
+        U = F + K
+        for i in prange(N, schedule='static'):
+            if ws != NULL:
+                va = &Va[i, 0]
+                q = &Q[i, 0]
+                qn = &Qn[i, 0]
+                qx = &Qx[i, 0]
+                for k in range(K):
+                    v = 0.0
+                    for l in range(L):
+                        v = v + va[l] * D[l, k]
+                    b[k] = v
+                _exact_bvls_bpp_ptr(&A_cov[0, 0], &A_inv[0, 0], b, qn, K, aug, map_idx, F, U,
+                                    y, b_subset, lower, upper)
+                _als_norm_row(qn, K)
+                for k in range(K):
+                    d = qn[k] - q[k]
+                    acc[acc_stride - 1] += d * d
+                    if extrap:
+                        qx[k] = qn[k] + beta * d
+                    else:
+                        qx[k] = qn[k]
+                if extrap:
+                    _als_norm_row(qx, K)
+                for k in range(K):
+                    for l in range(K):
+                        acc[l * K + k] += qx[l] * qx[k]
+                    for l in range(L):
+                        acc[<size_t>K * K + l * K + k] += va[l] * qx[k]
+        free(ws)
+    if alloc_err:
+        free(acc_all)
+        raise MemoryError("Out of memory allocating ALS thread workspace")
+    for l in range(K):
+        for k in range(K):
+            v = 0.0
+            for t in range(n_threads):
+                v += acc_all[<size_t>t * acc_stride + l * K + k]
+            QtQ[l, k] = v
+    for l in range(L):
+        for k in range(K):
+            v = 0.0
+            for t in range(n_threads):
+                v += acc_all[<size_t>t * acc_stride + <size_t>K * K + l * K + k]
+            VtQ[l, k] = v
+    for t in range(n_threads):
+        sq += acc_all[<size_t>t * acc_stride + acc_stride - 1]
+    free(acc_all)
+    return sqrt(sq / (<double>N * K))

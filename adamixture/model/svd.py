@@ -68,12 +68,18 @@ def _RSVD_once(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
         reserve_bytes=M * (k_prime + k + 1) * 4,
     )
     n_batches = int(np.ceil(M / chunk))
+    # Fused passes decode the genotypes tile by tile instead of materialising
+    # float chunks (ADAMIXTURE_CPU_FAST=0 restores the chunked BLAS passes).
+    fused = tools.fast_enabled()
 
     # Internal buffers
     accum_mat = np.zeros((N, k_prime), dtype=np.float32)
-    temp_accum = np.empty((N, k_prime), dtype=np.float32)
-    gen_buffer = np.empty((chunk, N), dtype=np.float32)
-    proj_chunk = np.empty((chunk, k_prime), dtype=np.float32)
+    if fused:
+        temp_accum = gen_buffer = proj_chunk = None
+    else:
+        temp_accum = np.empty((N, k_prime), dtype=np.float32)
+        gen_buffer = np.empty((chunk, N), dtype=np.float32)
+        proj_chunk = np.empty((chunk, k_prime), dtype=np.float32)
     proj_basis = rng.standard_normal(size=(M, k_prime), dtype=np.float32)
 
     # Patterson-Price genetic PCA weighting for ancestral individual subspace V
@@ -85,7 +91,10 @@ def _RSVD_once(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
     # 1) Prime iteration
     log.info("    1) Prime iteration...")
     t_prime = time.time()
-    for w in range(n_batches):
+    f = np.ascontiguousarray(f, dtype=np.float32)
+    if fused:
+        tools.svd_xtp(G, M, N, f, w_patterson, proj_basis, accum_mat)
+    for w in range(n_batches if not fused else 0):
         start_idx = w * chunk
         n_active = min(chunk, M - start_idx)
         buf = gen_buffer[:n_active]
@@ -102,7 +111,12 @@ def _RSVD_once(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
     t_power = time.time()
     singular_vals = np.zeros(k_prime, dtype=np.float32)
     for i in range(power):
-        for w in range(n_batches):
+        if fused:
+            # proj_basis is free until step 3 overwrites it: use it for X @ orth.
+            orth_matrix = np.ascontiguousarray(orth_matrix, dtype=np.float32)
+            tools.svd_xo(G, M, N, f, w_patterson, orth_matrix, proj_basis)
+            tools.svd_xtp(G, M, N, f, w_patterson, proj_basis, accum_mat)
+        for w in range(n_batches if not fused else 0):
             start_idx = w * chunk
             n_active = min(chunk, M - start_idx)
             buf = gen_buffer[:n_active]
@@ -136,7 +150,10 @@ def _RSVD_once(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
     # 3) Build projection
     log.info("    3) Build small matrix...")
     t_build = time.time()
-    for w in range(n_batches):
+    if fused:
+        orth_matrix = np.ascontiguousarray(orth_matrix, dtype=np.float32)
+        tools.svd_xo(G, M, N, f, None, orth_matrix, proj_basis)
+    for w in range(n_batches if not fused else 0):
         start_idx = w * chunk
         n_active = min(chunk, M - start_idx)
         buf = gen_buffer[:n_active]

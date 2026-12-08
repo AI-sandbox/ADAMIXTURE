@@ -8,6 +8,16 @@ from adamixture.src import adamixture, utils
 from adamixture.src.utils_c import em, tools
 
 
+@pytest.fixture(autouse=True)
+def _exact_em_kernels():
+    """These tests check the float64 kernels at 1e-11..1e-13; the fused float32
+    EM path (ADAMIXTURE_CPU_FAST) is covered in test_cpu_fast.py."""
+    prev = em.fast_enabled()
+    em.set_fast(False)
+    yield
+    em.set_fast(prev)
+
+
 def _numpy_em_reference(
     G_unp: np.ndarray,
     P: np.ndarray,

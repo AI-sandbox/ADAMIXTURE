@@ -1,4 +1,5 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, initializedcheck=False, cdivision=True
+cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport fmax, fmin, log, sqrtf, sqrt
 from libc.stdlib cimport free, malloc
@@ -20,6 +21,100 @@ cdef extern from "blas_helper.h" nogil:
     void adm_ll_fill_p1(const uint8_t* g_row, uint8_t shift,
                         const double* r_in, double* p1, size_t n)
 
+
+cdef extern from "fast_cpu.h" nogil:
+    int adm_fast_available()
+    size_t adm_fast_np(size_t N)
+    size_t adm_fl_ws_bytes()
+    void adm_fl_prepare(const double* Q, size_t N, size_t Np, int K,
+                        size_t i0, size_t i1, double* Qt)
+    size_t adm_fs_ws_bytes(int kp)
+    void adm_fs_prepare(const float* O, size_t N, size_t Np, int kp,
+                        size_t i0, size_t i1, float* Ot)
+    void adm_fs_xo_tile(const uint8_t* G, size_t N, size_t Np, int kp,
+                        const float* f, const float* w, size_t j0, int c,
+                        const float* Ot, float* out, void* ws)
+    void adm_fs_xtp_block(const uint8_t* G, size_t N, size_t M, int kp,
+                          const float* f, const float* w, const float* Pin,
+                          size_t i0, int nb, float* out, void* ws)
+    double adm_fl_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P,
+                       size_t j0, int c, const double* Qt, void* ws)
+    void adm_log_array(const double* x, double* y, size_t n)
+    enum:
+        ADM_FL_TILE
+        ADM_FS_TILE
+        ADM_FS_NI
+        ADM_FL_KMAX
+
+_FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
+cdef bint _use_fast = (adm_fast_available() != 0) and _FAST_ENV
+
+
+cpdef bint fast_available():
+    """True when the fused AVX2 kernels were compiled into this build."""
+    return adm_fast_available() != 0
+
+
+cpdef bint fast_enabled():
+    return _use_fast
+
+
+cpdef void set_fast(bint enabled):
+    """Selects the fused kernels (default when available) or the original ones."""
+    global _use_fast
+    _use_fast = enabled and adm_fast_available() != 0
+
+
+def log_array(double[::1] x):
+    """Vectorised log used by the fused log-likelihood (accuracy tests)."""
+    if not adm_fast_available():
+        raise RuntimeError("fused kernels not available in this build")
+    out = np.empty(x.shape[0], dtype=np.float64)
+    cdef double[::1] y = out
+    if x.shape[0] >= 4:
+        adm_log_array(&x[0], &y[0], <size_t>(x.shape[0] - x.shape[0] % 4))
+    return out[: x.shape[0] - x.shape[0] % 4]
+
+
+cdef double _ll_packed_fast(const uint8_t* G, size_t M, size_t N, const double* P,
+                            const double* Q, int K, int* err) noexcept nogil:
+    cdef:
+        size_t Np = adm_fast_np(N)
+        int n_prep = <int>((Np + 1023) // 1024)
+        int n_tiles = <int>((M + ADM_FL_TILE - 1) // ADM_FL_TILE)
+        int blk, tile, c
+        size_t i0, i1, j0
+        size_t ws_bytes = adm_fl_ws_bytes()
+        bint ok
+        double ll = 0.0
+        double* Qt
+        void* ws
+
+    Qt = <double*>malloc(<size_t>K * Np * sizeof(double))
+    if Qt == NULL:
+        err[0] = 1
+        return 0.0
+    for blk in prange(n_prep, schedule='static'):
+        i0 = <size_t>blk * 1024
+        i1 = i0 + 1024
+        if i1 > Np:
+            i1 = Np
+        adm_fl_prepare(Q, N, Np, K, i0, i1, Qt)
+    with parallel():
+        ws = malloc(ws_bytes)
+        ok = (ws != NULL)
+        if not ok:
+            err[0] = 1
+        for tile in prange(n_tiles, schedule='dynamic', chunksize=4):
+            if ok:
+                j0 = <size_t>tile * ADM_FL_TILE
+                c = <int>(M - j0)
+                if c > ADM_FL_TILE:
+                    c = ADM_FL_TILE
+                ll += adm_fl_tile(G, N, Np, K, P, j0, c, Qt, ws)
+        free(ws)
+    free(Qt)
+    return ll
 
 # Row-wise genotype reconstruction and log-likelihood (fused)
 cdef inline double _row_loglike(const uint8_t* g_row, const double* p, const double* Q, Py_ssize_t N, Py_ssize_t K) noexcept nogil:
@@ -284,6 +379,12 @@ cpdef double loglikelihood_packed(uintptr_t G_ptr, size_t M, size_t N, double[:,
 
     if M == 0 or N == 0 or K == 0:
         return 0.0
+    if _use_fast and K <= ADM_FL_KMAX:
+        with nogil:
+            ll = _ll_packed_fast(G, M, N, &P[0, 0], &Q[0, 0], <int>K, err_ptr)
+        if alloc_err:
+            raise MemoryError("Out of memory allocating packed loglikelihood workspace")
+        return ll
 
     Qt = _transpose_q(Q)
     if Qt == NULL:
@@ -671,3 +772,90 @@ cpdef void decompress_block_scaled(const uint8_t[:, ::1] G, float[:, ::1] data_b
                 ptr[i] = (<float>((gr[i] >> ((l & 3) << 1)) & 3) - u) * s
             else:
                 ptr[i] = 0.0
+
+
+# Fused SVD passes (genotypes decoded tile by tile, never materialised)
+cpdef void svd_xo(const uint8_t[:, ::1] G, const int M, const int N,
+                  const float[::1] f, const float[::1] w,
+                  const float[:, ::1] O, float[:, ::1] out):
+    """out = X O, X[j, i] = (g_ji - 2 f_j) * w_j (0 if missing; w None: 1); O is N x kp."""
+    cdef:
+        int kp = <int>O.shape[1]
+        size_t Np = adm_fast_np(<size_t>N)
+        int n_tiles = (M + ADM_FS_TILE - 1) // ADM_FS_TILE
+        int n_prep = <int>((Np + 1023) // 1024)
+        int tile, blk, c, err = 0
+        int* errp = &err
+        size_t i0, i1, j0
+        const float* wp = &w[0] if w is not None else NULL
+        float* Ot
+        void* ws
+    if O.shape[0] != N or out.shape[0] != M or out.shape[1] != kp:
+        raise ValueError("svd_xo: shape mismatch")
+    if M <= 0 or N <= 0:
+        return
+    Ot = <float*>malloc(<size_t>kp * Np * sizeof(float))
+    if Ot == NULL:
+        raise MemoryError("svd_xo")
+    with nogil:
+        for blk in prange(n_prep, schedule='static'):
+            i0 = <size_t>blk * 1024
+            i1 = i0 + 1024
+            if i1 > Np:
+                i1 = Np
+            adm_fs_prepare(&O[0, 0], <size_t>N, Np, kp, i0, i1, Ot)
+        with parallel():
+            ws = malloc(adm_fs_ws_bytes(kp))
+            if ws == NULL:
+                errp[0] = 1
+            for tile in prange(n_tiles, schedule='dynamic', chunksize=2):
+                if ws != NULL:
+                    j0 = <size_t>tile * ADM_FS_TILE
+                    c = M - <int>j0
+                    if c > ADM_FS_TILE:
+                        c = ADM_FS_TILE
+                    adm_fs_xo_tile(&G[0, 0], <size_t>N, Np, kp, &f[0], wp, j0, c,
+                                   Ot, &out[0, 0], ws)
+            free(ws)
+    free(Ot)
+    if err:
+        raise MemoryError("svd_xo")
+
+
+cpdef void svd_xtp(const uint8_t[:, ::1] G, const int M, const int N,
+                   const float[::1] f, const float[::1] w,
+                   const float[:, ::1] Pin, float[:, ::1] out):
+    """out = X^T Pin (see svd_xo); Pin is M x kp, out is N x kp."""
+    cdef:
+        int kp = <int>Pin.shape[1]
+        size_t Np = adm_fast_np(<size_t>N)
+        int n_threads = omp.omp_get_max_threads()
+        int nb, n_blk, blk, err = 0
+        int* errp = &err
+        size_t i0
+        const float* wp = &w[0] if w is not None else NULL
+        void* ws
+    if Pin.shape[0] != M or out.shape[0] != N or out.shape[1] != kp:
+        raise ValueError("svd_xtp: shape mismatch")
+    if M <= 0 or N <= 0:
+        return
+    if n_threads < 1:
+        n_threads = 1
+    nb = <int>(Np // <size_t>(3 * n_threads)) // 16 * 16
+    if nb < 16:
+        nb = 16
+    if nb > ADM_FS_NI:
+        nb = ADM_FS_NI
+    n_blk = <int>((Np + nb - 1) // nb)
+    with nogil, parallel():
+        ws = malloc(adm_fs_ws_bytes(kp))
+        if ws == NULL:
+            errp[0] = 1
+        for blk in prange(n_blk, schedule='dynamic', chunksize=1):
+            if ws != NULL:
+                i0 = <size_t>blk * nb
+                adm_fs_xtp_block(&G[0, 0], <size_t>N, <size_t>M, kp, &f[0], wp, &Pin[0, 0],
+                                 i0, nb if i0 + nb <= Np else <int>(Np - i0), &out[0, 0], ws)
+        free(ws)
+    if err:
+        raise MemoryError("svd_xtp")

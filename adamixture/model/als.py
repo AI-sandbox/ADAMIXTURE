@@ -3,7 +3,7 @@ import time
 
 import numpy as np
 
-from ..src.utils_c import batch_bvls_bpp, tools
+from ..src.utils_c import batch_bvls_bpp, bvls, tools
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +59,11 @@ def ALS(U: np.ndarray, S: np.ndarray, V: np.ndarray, f: np.ndarray,
     Q = V_aug @ ((Z_aug.T @ WP) @ pinv_P)
     tools.mapQ_d(Q, N, K)
 
+    if bvls.fast_enabled():
+        P, Q = _als_fused(P, Q, Z_aug, V_aug, w2, N, K, max_iter, tol, beta)
+        log.info(f"        Total ALS time={time.time() - t0:.3f}s")
+        return P, Q
+
     Q_prev = Q.copy()
     Q_extrap = np.empty_like(Q)
     Q_next = np.empty_like(Q)
@@ -99,4 +104,31 @@ def ALS(U: np.ndarray, S: np.ndarray, V: np.ndarray, f: np.ndarray,
     total_time = time.time() - t0
     log.info(f"        Total ALS time={total_time:.3f}s")
 
+    return P, Q
+
+
+def _als_fused(P: np.ndarray, Q: np.ndarray, Z_aug: np.ndarray, V_aug: np.ndarray,
+               w2: np.ndarray, N: int, K: int, max_iter: int, tol: float,
+               beta: float) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Same iteration as the loop in ``ALS``, with each half-step fused into one
+    parallel pass (BVLS solve, clipping and the next half-step's statistics).
+    """
+    Z_aug = np.ascontiguousarray(Z_aug)
+    V_aug = np.ascontiguousarray(V_aug)
+    w2 = np.ascontiguousarray(w2, dtype=np.float64)
+    L = Z_aug.shape[1]
+    A_q = np.ascontiguousarray(Q.T @ Q)          # Q_use^T Q_use
+    C_q = np.ascontiguousarray(V_aug.T @ Q)      # V_aug^T Q_use
+    A_p = np.empty((K, K))                       # P^T W P
+    D_p = np.empty((L, K))                       # Z_aug^T W P
+    Q_next = np.empty_like(Q)
+    Q_use = np.empty_like(Q)
+    for i in range(max_iter):
+        bvls.als_p_step(A_q, C_q, Z_aug, w2, P, A_p, D_p, 0.0, 1.0)
+        rmse_error = bvls.als_q_step(A_p, D_p, V_aug, Q, Q_next, Q_use, beta, A_q, C_q, 0.0, 1.0)
+        Q, Q_next = Q_next, Q
+        if rmse_error < tol:
+            log.info(f"        Convergence reached in iteration {i+1}.")
+            break
     return P, Q

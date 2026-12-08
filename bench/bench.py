@@ -16,11 +16,13 @@ import sys
 import time
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-import numpy as np
-import torch
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Import the package first, like the CLI: it sets the OpenMP / OpenBLAS
+# thread-wait defaults, which only take effect before those libraries load.
+import adamixture  # noqa: E402,F401
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
 from simulate import pack  # noqa: E402
 
 from adamixture.src import utils  # noqa: E402
@@ -56,6 +58,11 @@ def best_perm_rmse(Q_est, Q_true):
     return float(np.sqrt(np.mean((Q_est[:, perm] - Q_true) ** 2)))
 
 
+def _rss_gb():
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
@@ -68,7 +75,16 @@ def main():
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--json", default=None, help="append a JSON result line to this file")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--device", default="gpu", choices=["gpu", "cpu"])
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads (0 = library default)")
     a = ap.parse_args()
+    cpu = a.device == "cpu"
+    if a.threads > 0:
+        utils.set_cpu_threads(a.threads)
+
+    def sync():
+        if not cpu:
+            torch.cuda.synchronize()
 
     logging.basicConfig(stream=sys.stdout, level=logging.WARNING if a.quiet else logging.INFO,
                         format="%(message)s", force=True)
@@ -85,22 +101,22 @@ def main():
     M = int(d["M"])
     N = G_packed_np.shape[1]
     K = a.k
-    G = torch.from_numpy(G_packed_np.copy())
+    G = G_packed_np.copy() if cpu else torch.from_numpy(G_packed_np.copy())
 
-    torch.cuda.synchronize()
+    sync()
     times = {}
     t0 = time.time()
 
     t = time.time()
-    device_obj, tpb, f, U, S, V, G = setup(G, N, M, K, a.seed, 5, 1e-1, a.chunk_size, "gpu",
+    device_obj, tpb, f, U, S, V, G = setup(G, N, M, K, a.seed, 5, 1e-1, a.chunk_size, a.device,
                                            original=(a.algorithm == "brqn"), init_original="svd")
-    torch.cuda.synchronize()
+    sync()
     times["setup_svd"] = time.time() - t
 
     t = time.time()
     P0, Q0, init_ll = run_als(G, U, S, V, f, a.seed, M, N, K, 1000, 1e-4, 0.8, 3,
                               device_obj, a.chunk_size, tpb)
-    torch.cuda.synchronize()
+    sync()
     times["als"] = time.time() - t
     del U, S, V
 
@@ -110,20 +126,21 @@ def main():
                    a.max_iter, 5, 1000, 1e-4, 0.5, 1e-4, a.chunk_size, 3, 0.1,
                    device_obj, tpb, original=(a.algorithm == "brqn"), rtol=0.1, Q_hist=3,
                    init_original="svd", P_init=P0, Q_init=Q0)
-    torch.cuda.synchronize()
+    sync()
     times["solver"] = time.time() - t
     times["total"] = time.time() - t0
     iters = sum(1 for ln in cap.lines[n_lines0:] if ln.strip().startswith("Iteration"))
 
-    P_np = P.detach().cpu().double().numpy()
-    Q_np = Q.detach().cpu().double().numpy()
+    P_np = np.asarray(P, dtype=np.float64) if isinstance(P, np.ndarray) else P.detach().cpu().double().numpy()
+    Q_np = np.asarray(Q, dtype=np.float64) if isinstance(Q, np.ndarray) else Q.detach().cpu().double().numpy()
     from adamixture.src.utils_c import tools
     ll = tools.loglikelihood_packed(G_packed_np.ctypes.data, M, N, np.ascontiguousarray(P_np),
                                     np.ascontiguousarray(Q_np))
     rmse = best_perm_rmse(Q_np, Q_true)
     res = dict(tag=a.tag, N=N, M=M, K=K, algorithm=a.algorithm, iters=iters,
                init_ll=float(init_ll), final_ll=float(ll), q_rmse_vs_truth=rmse,
-               peak_mem_gb=torch.cuda.max_memory_allocated() / 1e9,
+               device=a.device, threads=a.threads,
+               peak_mem_gb=(_rss_gb() if cpu else torch.cuda.max_memory_allocated() / 1e9),
                **{f"t_{k}": round(v, 3) for k, v in times.items()})
     print("RESULT " + json.dumps(res))
     if a.json:

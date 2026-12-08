@@ -32,6 +32,44 @@ cdef extern from "blas_helper.h" nogil:
                                int n)
 
 
+cdef extern from "fast_cpu.h" nogil:
+    int adm_fast_available()
+    size_t adm_fast_np(size_t N)
+    size_t adm_fq_ws_bytes(int K, int nb)
+    size_t adm_fp_ws_bytes(int K)
+    int adm_fq_coef_stride(int K)
+    void adm_fq_prepare(const double* P, int K, size_t j0, size_t j1, float* coef)
+    void adm_fq_block(const uint8_t* G, size_t N, size_t M, int K,
+                      const double* P, const float* coef, const double* Q, size_t ib, int nb,
+                      double* xtx, double* xtz, void* ws)
+    void adm_fp_prepare(const double* Q, size_t N, size_t Np, int K,
+                        size_t i0, size_t i1, float* Qt, float* QPt)
+    void adm_fp_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P,
+                     size_t j0, int c, const float* Qt, const float* QPt,
+                     double* Hp, double* gp, void* ws)
+    enum:
+        ADM_FQ_NB
+        ADM_FP_TILE
+
+_FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
+cdef bint _use_fast = (adm_fast_available() != 0) and _FAST_ENV
+
+
+cpdef bint fast_available():
+    """True when the fused AVX2 kernels were compiled into this build."""
+    return adm_fast_available() != 0
+
+
+cpdef bint fast_enabled():
+    return _use_fast
+
+
+cpdef void set_fast(bint enabled):
+    """Selects the fused kernels (default when available) or the original ones."""
+    global _use_fast
+    _use_fast = enabled and adm_fast_available() != 0
+
+
 cpdef bint blas_has_dgemm():
     return adm_blas_has_dgemm() != 0
 
@@ -253,6 +291,201 @@ cdef enum:
     Q_SNP_TILE = 256
     P_SNP_TILE = 128
     P_IND_TILE = 1040
+
+
+
+cdef int _run_q_sqp_fast(const uint8_t* G, const double* Q, double* Q_next, const double* P,
+                         double* XtX_q, double* Xtz_q, const double* v_kk,
+                         int M, int N, int K) noexcept nogil:
+    """Q update with the fused float32 gradient/Hessian kernel (fast_cpu.h)."""
+    cdef:
+        int n_threads = openmp.omp_get_max_threads()
+        int nb, n_blocks, blk, ib, nbb, li, k, n_prep
+        int sz = K + 2
+        size_t S = <size_t>adm_fq_coef_stride(K)
+        size_t j0, j1
+        float* coef = NULL
+        int alloc_err = 0
+        int* err_ptr = &alloc_err
+        bint ok
+        bint direct = (XtX_q != NULL) and (Xtz_q != NULL)
+        size_t sol_doubles, ws_bytes
+        void* ws
+        double* sol
+        double* xtx
+        double* xtz
+        double* tableau
+        double* d_buf
+        double* tmp_buf
+        double* delta
+        double* tmp_k
+        double* tmp_k2
+        const double* qi
+        double* q_out
+        uint8_t* swept_ws
+        int* idx_ws
+
+    if n_threads < 1:
+        n_threads = 1
+    nb = N // (3 * n_threads)
+    nb = (nb // 16) * 16
+    if nb < 16:
+        nb = 16
+    if nb > ADM_FQ_NB:
+        nb = ADM_FQ_NB
+    n_blocks = (N + nb - 1) // nb
+    ws_bytes = adm_fq_ws_bytes(K, nb)
+    sol_doubles = <size_t>nb * K * K + <size_t>nb * K + <size_t>sz * sz + <size_t>2 * sz + <size_t>3 * K
+
+    # Per-SNP float coefficients shared by all blocks (built per tile instead
+    # when they would take more than 512 MB).
+    if <size_t>M * S * sizeof(float) <= (<size_t>512 << 20):
+        coef = <float*>malloc(<size_t>M * S * sizeof(float))
+    if coef != NULL:
+        n_prep = (M + 4095) // 4096
+        for blk in prange(n_prep, schedule=static):
+            j0 = <size_t>blk * 4096
+            j1 = j0 + 4096
+            if j1 > <size_t>M:
+                j1 = <size_t>M
+            adm_fq_prepare(P, K, j0, j1, coef)
+
+    with parallel():
+        ws = malloc(ws_bytes)
+        sol = <double*>malloc(sol_doubles * sizeof(double))
+        swept_ws = <uint8_t*>malloc(<size_t>K * sizeof(uint8_t))
+        idx_ws = <int*>malloc(<size_t>K * sizeof(int))
+        ok = (ws != NULL) and (sol != NULL) and (swept_ws != NULL) and (idx_ws != NULL)
+        if not ok:
+            err_ptr[0] = 1
+        for blk in prange(n_blocks, schedule='dynamic', chunksize=1):
+            if ok:
+                ib = blk * nb
+                nbb = N - ib
+                if nbb > nb:
+                    nbb = nb
+                if direct:
+                    xtx = XtX_q + <size_t>ib * K * K
+                    xtz = Xtz_q + <size_t>ib * K
+                else:
+                    xtx = sol
+                    xtz = sol + <size_t>nb * K * K
+                adm_fq_block(G, <size_t>N, <size_t>M, K, P, coef, Q, <size_t>ib, nbb, xtx, xtz, ws)
+                if Q_next != NULL:
+                    tableau = sol + <size_t>nb * K * K + <size_t>nb * K
+                    d_buf = tableau + <size_t>sz * sz
+                    tmp_buf = d_buf + sz
+                    delta = tmp_buf + sz
+                    tmp_k = delta + K
+                    tmp_k2 = tmp_k + K
+                    for li in range(nbb):
+                        qi = Q + <size_t>(ib + li) * K
+                        q_out = Q_next + <size_t>(ib + li) * K
+                        create_tableau_simplex_local(tableau, xtx + <size_t>li * K * K, xtz + <size_t>li * K,
+                                                     qi, v_kk, K, tmp_k, tmp_k2)
+                        quadratic_program_local(delta, tableau, qi, K, 1, d_buf, tmp_buf, swept_ws)
+                        for k in range(K):
+                            q_out[k] = qi[k] + delta[k]
+                        project_q_simplex_row_idx(q_out, K, 1e-5, idx_ws)
+        free(idx_ws)
+        free(swept_ws)
+        free(sol)
+        free(ws)
+    free(coef)
+    return -1 if alloc_err else 0
+
+
+cdef int _update_p_sqp_fast(const uint8_t* G, const double* Q, const double* P, double* P_next,
+                            int M, int N, int K) noexcept nogil:
+    """P update with the fused float32 gradient/Hessian kernel (fast_cpu.h)."""
+    cdef:
+        int npair = K * (K + 1) // 2
+        int sz = K + 1
+        size_t Np = adm_fast_np(<size_t>N)
+        int n_tiles = (M + ADM_FP_TILE - 1) // ADM_FP_TILE
+        int n_prep = <int>((Np + 1023) // 1024)
+        int tile, blk, c, r, k, k2, pr
+        size_t j0, i0, i1, ws_bytes, sol_doubles
+        int alloc_err = 0
+        int* err_ptr = &alloc_err
+        bint ok
+        double v
+        float* Qt
+        float* QPt
+        void* ws
+        double* sol
+        double* Hp
+        double* gp
+        double* tableau
+        double* d_buf
+        double* tmp_buf
+        double* delta
+        const double* hp
+        const double* gr
+        const double* pj
+        double* p_out
+        uint8_t* swept_ws
+
+    Qt = <float*>malloc(<size_t>K * Np * sizeof(float))
+    QPt = <float*>malloc(<size_t>npair * Np * sizeof(float))
+    if Qt == NULL or QPt == NULL:
+        free(QPt)
+        free(Qt)
+        return -1
+    for blk in prange(n_prep, schedule='static'):
+        i0 = <size_t>blk * 1024
+        i1 = i0 + 1024
+        if i1 > Np:
+            i1 = Np
+        adm_fp_prepare(Q, <size_t>N, Np, K, i0, i1, Qt, QPt)
+
+    ws_bytes = adm_fp_ws_bytes(K)
+    sol_doubles = <size_t>ADM_FP_TILE * (npair + K) + <size_t>sz * sz + <size_t>2 * sz + <size_t>K
+    with parallel():
+        ws = malloc(ws_bytes)
+        sol = <double*>malloc(sol_doubles * sizeof(double))
+        swept_ws = <uint8_t*>malloc(<size_t>K * sizeof(uint8_t))
+        ok = (ws != NULL) and (sol != NULL) and (swept_ws != NULL)
+        if not ok:
+            err_ptr[0] = 1
+        for tile in prange(n_tiles, schedule='dynamic', chunksize=1):
+            if ok:
+                j0 = <size_t>tile * ADM_FP_TILE
+                c = M - <int>j0
+                if c > ADM_FP_TILE:
+                    c = ADM_FP_TILE
+                Hp = sol
+                gp = Hp + <size_t>ADM_FP_TILE * npair
+                tableau = gp + <size_t>ADM_FP_TILE * K
+                d_buf = tableau + <size_t>sz * sz
+                tmp_buf = d_buf + sz
+                delta = tmp_buf + sz
+                adm_fp_tile(G, <size_t>N, Np, K, P, j0, c, Qt, QPt, Hp, gp, ws)
+                for r in range(c):
+                    hp = Hp + <size_t>r * npair
+                    gr = gp + <size_t>r * K
+                    pj = P + (j0 + r) * K
+                    p_out = P_next + (j0 + r) * K
+                    pr = 0
+                    for k in range(K):
+                        tableau[k * sz + K] = gr[k]
+                        tableau[K * sz + k] = gr[k]
+                        for k2 in range(k, K):
+                            v = hp[pr]
+                            tableau[k * sz + k2] = v
+                            tableau[k2 * sz + k] = v
+                            pr = pr + 1
+                    tableau[K * sz + K] = 0.0
+                    quadratic_program_local(delta, tableau, pj, K, 0, d_buf, tmp_buf, swept_ws)
+                    for k in range(K):
+                        p_out[k] = pj[k] + delta[k]
+                    project_p_box_row(p_out, K, 1e-5)
+        free(swept_ws)
+        free(sol)
+        free(ws)
+    free(QPt)
+    free(Qt)
+    return -1 if alloc_err else 0
 
 
 cdef inline void _q_fill_4snps_f64(const uint8_t* g_row, double* qp0, double* qp1, double* qp2, double* qp3,
@@ -493,6 +726,8 @@ cdef int _run_q_sqp(const uint8_t* G, const double* Q, double* Q_next, const dou
 
     if M <= 0 or N <= 0 or K <= 0:
         return 0
+    if _use_fast:
+        return _run_q_sqp_fast(G, Q, Q_next, P, XtX_q, Xtz_q, v_kk, M, N, K)
 
     if n_threads < 1:
         n_threads = 1
@@ -683,6 +918,10 @@ cpdef void update_p_sqp(const uint8_t[:,::1] G, const double[:,::1] Q, const dou
         size_t ws_doubles
 
     if M <= 0 or N <= 0 or K <= 0:
+        return
+    if _use_fast:
+        if _update_p_sqp_fast(&G[0, 0], &Q[0, 0], &P[0, 0], &P_next[0, 0], M, N, K) != 0:
+            raise MemoryError("Out of memory allocating SQP P workspace")
         return
 
     Qt = <double*>malloc(<size_t>K * N * sizeof(double))
