@@ -44,7 +44,7 @@ def adam_update(param: torch.Tensor, param_target: torch.Tensor, m: torch.Tensor
     return param
 
 
-adam_update_compiled = torch.compile(adam_update, disable=not hasattr(torch, "compile"))
+adam_update_compiled = utils.lazy_compile(adam_update)
 
 
 def em_batch_math(
@@ -92,7 +92,7 @@ def em_batch_math(
     return A_part, B_part, T_part, T_sum_part, q_bat_part
 
 
-em_batch_compiled = torch.compile(em_batch_math, disable=not hasattr(torch, "compile"))
+em_batch_compiled = utils.lazy_compile(em_batch_math)
 
 
 def _em_final_from_scale(
@@ -146,8 +146,8 @@ def em_final_update(P: torch.Tensor, Q: torch.Tensor, A_accum: torch.Tensor, B_a
     return _em_final_from_scale(P, Q, A_accum, B_accum, T_accum, scale_Q, P_target, Q_target)
 
 
-em_final_from_scale_compiled = torch.compile(_em_final_from_scale, disable=not hasattr(torch, "compile"))
-em_final_compiled = torch.compile(em_final_update, disable=not hasattr(torch, "compile"))
+em_final_from_scale_compiled = utils.lazy_compile(_em_final_from_scale)
+em_final_compiled = utils.lazy_compile(em_final_update)
 
 
 class EMAdamOptimizer:
@@ -316,6 +316,24 @@ class EMAdamOptimizer:
             return self._run_em_step_mps_packed(G, P, Q, M, chunk_size)
 
         need_q_bat = self.q_scale is None
+
+        if (P.device.type == "cuda" and P.dtype == torch.float64
+                and utils.is_packed_genotype_tensor(G, M) and utils.fused_enabled(G, P.size(1))):
+            # Fused packed-genotype kernels: A/B/T (and the observed counts on the
+            # first sweep) straight from the 2-bit matrix, no unpacked chunks.
+            from . import fused_gpu
+            fused_gpu.em_stats(G, P, Q, M, self.A_accum, self.B_accum, self.T_accum, chunk_size,
+                               counts=self.q_bat if need_q_bat else None)
+            if need_q_bat:
+                self.q_bat.mul_(2.0)
+                self.q_scale = torch.clamp(self.q_bat, min=1e-5).reciprocal_().unsqueeze(1)
+            # The remaining work is a handful of tiny elementwise ops on M x K / N x K:
+            # eager is faster than torch.compile once compile warm-up and the
+            # recompiles on every learning-rate change are counted.
+            self._use_compile = False
+            return _em_final_from_scale(P, Q, self.A_accum, self.B_accum, self.T_accum, self.q_scale,
+                               self.P_EM, self.Q_EM)
+
         self.A_accum.zero_()
         self.B_accum.zero_()
         self.T_accum.zero_()
@@ -393,7 +411,7 @@ def logl_batch_math(g_chunk: torch.Tensor, p_batch: torch.Tensor, Q: torch.Tenso
     return (ll_chunk * mask).sum()
 
 
-logl_batch_compiled = torch.compile(logl_batch_math, disable=not hasattr(torch, "compile"))
+logl_batch_compiled = utils.lazy_compile(logl_batch_math)
 
 
 def loglikelihood_gpu(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, M: int, N: int, batch_size: int, device: torch.device, threads_per_block: int) -> float:
@@ -415,6 +433,11 @@ def loglikelihood_gpu(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, M: int,
     """
     if device.type == 'mps':
         return utils.loglikelihood_cpu_chunked(G, P, Q, M, batch_size)
+
+    if (P.device.type == "cuda" and utils.is_packed_genotype_tensor(G, M)
+            and utils.fused_enabled(G, P.size(1))):
+        from . import fused_gpu
+        return fused_gpu.loglik(G, P.to(torch.float64), Q, M, batch_size)
 
     ll_tensor = torch.tensor(0.0, dtype=torch.float64, device=device)
     Q_64 = Q.to(torch.float64)

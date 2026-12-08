@@ -839,8 +839,24 @@ def manage_gpu_memory(
     dim = (M + N) * K
     chunk_rows = min(chunk_size, M)
     chunk_uint8 = chunk_rows * N
+    # The fused packed-genotype kernels read the 2-bit matrix directly: no unpacked
+    # float chunks or (chunk x N) float64 temporaries are allocated.
+    fused = fused_enabled(G, K) and is_packed_genotype_tensor(G, M)
 
-    if algorithm == 'adamem':
+    if fused:
+        if algorithm == 'adamem':
+            # P/Q, Adam moments, EM targets, A/B/T accumulators, best P/Q, counts.
+            optimizer_total = (8 * M * K + 8 * N * K + N) * bytes_per_float64
+        elif algorithm == 'brqn':
+            hessian_total = ((M + N) * K * K + (M + N) * K) * bytes_per_float64
+            qn_history_total = 3 * dim * q_hist * bytes_per_float64
+            parameter_total = 9 * dim * bytes_per_float64
+            # SQP outputs and the float32 copies of Q read by the kernels.
+            optimizer_total = (hessian_total + qn_history_total + parameter_total
+                               + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32)
+        else:
+            raise ValueError(f"Unknown algorithm for GPU memory estimate: {algorithm}")
+    elif algorithm == 'adamem':
         # Adam-EM peak memory (float64 on CUDA):
         # current P/Q, optimizer moments, EM accumulation buffers, best P/Q,
         # plus the large per-chunk EM/log-likelihood temporaries.
@@ -884,7 +900,7 @@ def manage_gpu_memory(
     memory_data_MB = (G.numel() * G.element_size()) / (1024 ** 2)
 
     # Base chunk unpacking memory is already accounted for in svd/adam formulas but adding base unpack buffer:
-    memory_chunk_MB = chunk_size * N * bytes_per_float32 / (1024 ** 2)
+    memory_chunk_MB = 0.0 if fused else chunk_size * N * bytes_per_float32 / (1024 ** 2)
 
     # Total required with some buffer
     total_required_MB = memory_data_MB + peak_memory_MB + memory_chunk_MB
@@ -915,7 +931,6 @@ def load_extensions(device: Any) -> None:
 
     import os
     torch = require_torch()
-    from torch.utils.cpp_extension import load
 
     set_cuda_arch_list_if_needed(device)
 
@@ -943,14 +958,124 @@ def load_extensions(device: Any) -> None:
     cuda_flags = ["-O3", "--use_fast_math"]
     cpp_flags = ["-O3"]
 
-    for ext in extensions:
-        load(
-            name=f"{ext}_{arch_tag}",
-            sources=[os.path.join(cuda_dir, f"{ext}.cu")],
-            verbose=False,
-            extra_cuda_cflags=cuda_flags,
-            extra_cflags=cpp_flags,
-        )
+    # (name, source, extra_cuda_cflags, optional)
+    specs = [(f"{ext}_{arch_tag}", os.path.join(cuda_dir, f"{ext}.cu"), cuda_flags, False)
+             for ext in extensions]
+    # Fused packed-genotype kernels (float32 compute, float64 reductions). Built
+    # without --use_fast_math so logf keeps full float32 accuracy for the
+    # log-likelihood. Optional: callers fall back to the PyTorch path if absent.
+    fused_src = os.path.join(cuda_dir, "fused_kernel.cu")
+    want_fused = os.path.exists(fused_src) and os.environ.get("ADAMIXTURE_FUSED", "1") != "0"
+    if want_fused:
+        specs.append((f"fused_kernel_{arch_tag}", fused_src, ["-O3"], True))
+
+    global _FUSED_AVAILABLE
+    for name, src, cflags, optional in specs:
+        try:
+            _load_extension_cached(name, src, cflags, cpp_flags)
+            if optional:
+                _FUSED_AVAILABLE = True
+        except Exception as exc:
+            if not optional:
+                raise
+            log.warning(f"    Fused CUDA kernels unavailable ({exc}); using PyTorch path.")  # pragma: no cover
+            _FUSED_AVAILABLE = False
+
+
+_LOADED_EXTENSIONS: set = set()
+
+
+def _extension_build_dir(name: str) -> str:
+    """Build directory torch.utils.cpp_extension uses for ``name`` (same rules)."""
+    import os
+    import sys
+    torch = require_torch()
+    root = os.environ.get("TORCH_EXTENSIONS_DIR")
+    if root is None:
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        cu_str = "cpu" if torch.version.cuda is None else f"cu{torch.version.cuda.replace('.', '')}"
+        py = f"py{sys.version_info.major}{sys.version_info.minor}{getattr(sys, 'abiflags', '')}"
+        root = os.path.join(os.path.realpath(os.path.join(cache, "torch_extensions")), f"{py}_{cu_str}")
+    return os.path.join(root, name)
+
+
+def _extension_stamp(src: str, cuda_flags: list, cpp_flags: list) -> str:
+    import hashlib
+    torch = require_torch()
+    h = hashlib.sha1()
+    with open(src, "rb") as fh:
+        h.update(fh.read())
+    h.update(repr((cuda_flags, cpp_flags, torch.__version__, torch.version.cuda)).encode())
+    return h.hexdigest()
+
+
+def _load_extension_cached(name: str, src: str, cuda_flags: list, cpp_flags: list) -> None:
+    """
+    Description:
+    Loads one JIT CUDA extension. When the library built by a previous run is
+    still current (stamp of source contents, flags and torch version matches) it
+    is loaded directly with ``torch.ops.load_library``. That skips importing
+    ``torch.utils.cpp_extension`` (which probes PATH for ROCm/CUDA at import;
+    ~1 s on WSL where PATH includes Windows mounts) and running ninja. Otherwise
+    it falls back to ``torch.utils.cpp_extension.load`` and refreshes the stamp.
+    """
+    import os
+    torch = require_torch()
+    if name in _LOADED_EXTENSIONS:
+        return
+    stamp = _extension_stamp(src, cuda_flags, cpp_flags)
+    build_dir = _extension_build_dir(name)
+    so_path = os.path.join(build_dir, f"{name}.so")
+    stamp_path = os.path.join(build_dir, "adamixture.stamp")
+    try:
+        with open(stamp_path) as fh:
+            cached = fh.read().strip()
+    except OSError:
+        cached = None
+    if cached == stamp and os.path.exists(so_path):
+        try:
+            torch.ops.load_library(so_path)
+            _LOADED_EXTENSIONS.add(name)
+            return
+        except Exception:  # stale or incompatible library: rebuild below
+            pass
+
+    from torch.utils.cpp_extension import load
+    load(name=name, sources=[src], verbose=False,
+         extra_cuda_cflags=cuda_flags, extra_cflags=cpp_flags)
+    _LOADED_EXTENSIONS.add(name)
+    try:
+        if os.path.exists(so_path):
+            with open(stamp_path, "w") as fh:
+                fh.write(stamp)
+    except OSError:
+        pass
+
+
+_FUSED_AVAILABLE = False
+FUSED_MAX_K = 16
+
+
+def fused_enabled(G: Any, K: int) -> bool:
+    """
+    Description:
+    True when the fused packed-genotype CUDA kernels can be used: the extension
+    loaded, G is a 2-bit packed uint8 tensor (on CUDA, or on CPU for streaming)
+    and K is within the templated range. Set ADAMIXTURE_FUSED=0 to disable.
+
+    Args:
+        G (Any): Genotype tensor.
+        K (int): Number of ancestral populations.
+
+    Returns:
+        bool: Whether the fused kernels apply.
+    """
+    if not _FUSED_AVAILABLE or K > FUSED_MAX_K or K < 1:
+        return False
+    if os.environ.get("ADAMIXTURE_FUSED", "1") == "0":
+        return False
+    torch = require_torch()
+    return isinstance(G, torch.Tensor) and G.dtype == torch.uint8 and G.ndim == 2
 
 
 def is_packed_genotype_tensor(G: Any, M: int) -> bool:
@@ -1299,6 +1424,13 @@ def calculate_frequencies_gpu(G_torch: "torch.Tensor", M: int, chunk_size: int, 
     Returns:
         torch.Tensor: Computed 1D allele frequency tensor.
     """
+    dev_type = getattr(device_obj, "type", str(device_obj)).lower()
+    if dev_type == "cuda" and is_packed_genotype_tensor(G_torch, M) and fused_enabled(G_torch, 1):
+        # Fused kernel: exact integer counts, no torch.compile warm-up.
+        from ..model import fused_gpu
+        device_target = device_obj.torch_device if hasattr(device_obj, "torch_device") else device_obj
+        return fused_gpu.frequencies(G_torch, M, chunk_size, device_target)
+
     current_chunk_size = chunk_size
 
     while True:
@@ -1314,3 +1446,32 @@ def calculate_frequencies_gpu(G_torch: "torch.Tensor", M: int, chunk_size: int, 
             current_chunk_size = reduce_gpu_chunk_or_raise(
                 current_chunk_size, exc, "calculating allele frequencies"
             )
+
+
+def lazy_compile(fn: Callable) -> Callable:
+    """
+    Description:
+    Wraps ``fn`` so ``torch.compile`` runs on its first call instead of at import.
+    Calling ``torch.compile`` at module import pulls in ``torch._dynamo`` (~0.5 s)
+    even on code paths (e.g. the fused CUDA kernels) that never use the compiled
+    function.
+
+    Args:
+        fn (Callable): Function to compile lazily.
+
+    Returns:
+        Callable: Wrapper that compiles ``fn`` on first use.
+    """
+    import functools
+
+    compiled = None
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        nonlocal compiled
+        if compiled is None:
+            torch = require_torch()
+            compiled = torch.compile(fn) if hasattr(torch, "compile") else fn
+        return compiled(*args, **kwargs)
+
+    return wrapper

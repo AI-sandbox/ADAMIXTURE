@@ -69,6 +69,10 @@ def _SVD_gpu_once(G: torch.Tensor, N: int, M: int, f: torch.Tensor, k: int, seed
     gen.manual_seed(seed)
 
     proj_basis = torch.randn((M, L), dtype=torch.float32, generator=gen, device=device)
+
+    if _use_fused_svd(G, M, L, device):
+        return _SVD_gpu_fused(G, N, M, f, k, power, tol, chunk_size, device, proj_basis, t0)
+
     accum_mat = torch.zeros((N, L), dtype=torch.float32, device=device)
 
     n_batches = math.ceil(M / chunk_size)
@@ -157,6 +161,77 @@ def _SVD_gpu_once(G: torch.Tensor, N: int, M: int, f: torch.Tensor, k: int, seed
     total_time = time.time() - t0
     log.info(f"\n    Total time for SVD={total_time:.3f}s")
 
+    return U_final, S_final, V_final
+
+
+def _use_fused_svd(G: torch.Tensor, M: int, L: int, device: torch.device) -> bool:
+    """Fused packed-genotype SVD passes apply (CUDA, packed G, supported rank)."""
+    if device.type != "cuda" or not utils.is_packed_genotype_tensor(G, M):
+        return False
+    from . import fused_gpu
+    return utils.fused_enabled(G, 1) and fused_gpu.svd_rank_bucket(L) is not None
+
+
+def _SVD_gpu_fused(G: torch.Tensor, N: int, M: int, f: torch.Tensor, k: int, power: int,
+                   tol: float, chunk_size: int, device: torch.device,
+                   proj_basis: torch.Tensor, t0: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Same randomized SVD with dynamic shifts as ``_SVD_gpu_once``, but each pass over
+    the centred genotypes (X @ V and X^T @ U) is a single fused kernel on the 2-bit
+    packed matrix instead of unpacking float32 chunks and calling matmul.
+    """
+    from . import fused_gpu
+    L = proj_basis.size(1)
+    f_work = f.to(device=device, dtype=torch.float32)
+    w_patterson = 1.0 / torch.sqrt(2.0 * torch.clamp(f_work * (1.0 - f_work), min=1e-4))
+
+    log.info("    1) Prime iteration...")
+    ts = time.time()
+    accum_mat = fused_gpu.svd_xtu(G, f_work, w_patterson, proj_basis, M, N, chunk_size)
+    orth_matrix, _, _ = eigSVD_gpu(accum_mat.T)
+    log.info(f"        time={time.time() - ts:.4f}s")
+
+    log.info("    2) Power iterations...")
+    ts_power = time.time()
+    alpha = torch.tensor(0.0, device=device)
+    singular_vals = torch.zeros(L, device=device)
+    for i in range(power):
+        proj_basis = fused_gpu.svd_xv(G, f_work, w_patterson, orth_matrix, M, chunk_size)
+        accum_mat = fused_gpu.svd_xtu(G, f_work, w_patterson, proj_basis, M, N, chunk_size)
+
+        Q, S, _ = eigSVD_gpu(accum_mat.sub(orth_matrix, alpha=alpha.item()).T)
+
+        if i > 0:
+            s_current = S + alpha
+            rel_diff = torch.abs(s_current - singular_vals) / torch.maximum(s_current, torch.tensor(1e-12, device=device))
+            max_err = torch.max(rel_diff[:k])
+            if max_err < tol:
+                log.info(f"        Converged at iteration {i}.")
+                break
+            singular_vals.copy_(s_current)
+        else:
+            singular_vals.copy_(S + alpha)
+
+        if S[-1] > alpha:
+            alpha = 0.5 * (S[-1] + alpha)
+
+        orth_matrix = Q.contiguous()
+    log.info(f"        time={time.time() - ts_power:.4f}s")
+
+    log.info("    3) Build small matrix...")
+    ts_build = time.time()
+    proj_basis = fused_gpu.svd_xv(G, f_work, None, orth_matrix, M, chunk_size)
+    log.info(f"        time={time.time() - ts_build:.4f}s")
+
+    log.info("    4) SVD of small matrix...")
+    ts_svd = time.time()
+    u_cond, s_all, v_cond = eigSVD_gpu(proj_basis.T)
+    log.info(f"        time={time.time() - ts_svd:.4f}s")
+
+    S_final = s_all[:k].contiguous()
+    U_final = u_cond[:, :k].contiguous()
+    V_final = (orth_matrix @ v_cond[:, :k]).contiguous()
+    log.info(f"\n    Total time for SVD={time.time() - t0:.3f}s")
     return U_final, S_final, V_final
 
 
