@@ -64,7 +64,7 @@ Kernel times at 10k x 100k (ms), original float64 PyTorch -> fused:
 | log-likelihood | ~357 -> 7.0 | 7.4 | 10.1 | 14.3 |
 | SQP P solve | 0.5 | 7.0 | 38 -> 15 | 103 -> 26 |
 | Adam-EM statistics | 1190 -> 10.2 -> 9.4 | 27.7 -> 11.0 | 21.5 -> 14.2 | |
-| randomized SVD (whole) | 279 -> 82 | | | |
+| randomized SVD (whole) | 279 -> 82 -> 42 | | | |
 
 The second arrow is the later P-side kernel round (`bench/kexp/`). The P pass and the Adam-EM A/B
 pass now use an owner layout that mirrors the Q pass. Each thread owns one SNP, keeps float P and
@@ -125,6 +125,45 @@ units higher at 10k and 20k. Final log-likelihoods move within the solvers' stop
 (20k K5 brqn -4134999591.69 -> -.42, sqpjump -.37 -> -.34). K = 8 on 2k x 50k is chaotic
 either way (brqn -103209978, sqpjump -103210049). The randomized SVD (0.2-0.8 s) is now the
 largest part of initialisation.
+
+## GPU randomized SVD
+
+The randomized SVD is almost entirely its passes over the packed genotypes: one X^T U pass to
+start, then an X V and an X^T U pass per power iteration (4 at the defaults), then a final X V
+pass. The L x L eigensolves take about 0.5 ms each. Two kernel changes
+(`bench/kexp/svd_time.py` times each pass):
+
+1. **X V (`svd_xv`) in the owner layout of the P pass.** Each thread owns SP SNPs of one byte
+   row (SP = 4 for L <= 24, else 2) and streams the individuals. The V tile is a contiguous slice
+   of V, read as broadcast float4 loads, so each load feeds 4 SP FMAs. The old kernel split each
+   byte row over a warp and reduced with shuffles.
+2. **X^T U (`svd_xtu`) with 2 individuals per thread** for L <= 32 (4 was slower; at L >= 40 it
+   makes no difference). The U tile is zero padded to whole bytes, so the 4 SNPs of a byte always
+   run unrolled.
+
+Pass times (ms), old -> new, L = max(K + 10, 20) padded to a bucket:
+
+| Data (N x M) | L | X V | X^T U |
+|---|---|---|---|
+| 20k x 200k | 20 | 36.9 -> 13.9 | 19.5 -> 15.1 |
+| 10k x 100k | 20 | 9.4 -> 3.5 | 4.6 -> 3.6 |
+| 10k x 100k | 28 | 18.3 -> 5.3 | |
+| 10k x 100k | 40 | 19.2 -> 5.9 | 8.3 -> 8.6 |
+| 10k x 100k | 64 | 40.5 -> 9.2 | 13.1 -> 14.0 |
+
+Whole SVD, warm: 20k x 200k 0.286 -> 0.151 s, 10k x 100k 0.080 -> 0.042 s.
+`tests/test_fused_svd_passes.py` checks both passes against float64 references for every rank
+bucket, with odd shapes, missing data, the per-SNP scale, chunking and the split-individual grid.
+The summation order changes, so the SVD, and with it the ALS start, moves at float32 rounding
+level.
+
+In `bench.py` the setup + SVD phase includes one-off costs: CUDA library initialisation, first
+kernel loads, and the frequency pass. It went 0.65-0.79 -> 0.44-0.47 s at 20k x 200k and stayed
+about 0.25 s at 10k x 100k. Because the start moves slightly, the solver iteration counts move
+too. 20k K5: brqn 14 -> 12 iterations, sqpjump 11 -> 10. 10k K3 sqpjump: 26 -> 36. The final
+log-likelihoods agree within stopping noise. The chaotic K = 8 run on 2k x 50k changed the most:
+sqpjump went 199 -> 538 iterations (2.2 -> 5.7 s) and reached a better optimum (-103209953 vs.
+-103210049; brqn -103210011).
 
 # New solver: `--algorithm sqpjump` (GPU and CPU)
 

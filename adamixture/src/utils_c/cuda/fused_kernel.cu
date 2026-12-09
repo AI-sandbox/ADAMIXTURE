@@ -240,6 +240,16 @@ constexpr int PO_TN = 256;
 constexpr int PO_RB = 32;              // byte rows per block (128 SNPs)
 constexpr int PO_GW = PO_TN / 4 + 1;   // padded 32-bit words per genotype row
 
+// Owner-layout svd_xv geometry: SP SNPs per thread (4 for L <= 24, else 2), so 32 SP
+// byte rows per block, and TN individuals per tile (256 when the V tile and the genotype
+// tile fit in 48 KB of static shared memory, else 128).
+template <int L> struct SvdXvTile {
+    static constexpr int sp = (L <= 24) ? 4 : 2;
+    static constexpr int rows = 32 * sp;
+    static constexpr int value = (L * 256 + rows * 65) * 4 <= 48 * 1024 ? 256 : 128;
+    static_assert((L * value + rows * (value / 4 + 1)) * 4 <= 48 * 1024, "svd_xv tiles exceed 48 KB");
+};
+
 // Stage individuals [n0, n0 + tn) of Q (interleaved, zero padded) and of byte rows
 // [row0, row0 + PO_RB) of G (padding = 0xFF = missing) into shared memory.
 template <int K>
@@ -710,160 +720,201 @@ em_ab_own_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
 //   svd_xv : out[m, l]  = scale_m * sum_n x_mn V[n, l]        (V: N x L, row-major)
 //   svd_xtu: out[n, l] += sum_m x_mn scale_m U[m, l]          (U: M x L, global rows)
 // scale may be null (= 1). L is padded to a bucket; padded columns are zero.
-// svd_xv uses a tiled SNP-block geometry (32 SNPs per block), svd_xtu the Q-pass geometry.
+// svd_xv uses the owner layout of the P pass, svd_xtu the Q-pass geometry.
 // --------------------------------------------------------------------------------
-// svd_xv: a block owns 8 byte rows (32 SNPs), one warp per byte row. Each thread
-// handles SP SNPs of its byte (SP = 4 for L <= 32, else 2) over individuals
-// n = nl + stride * t, so every V value read from shared memory feeds SP FMAs.
-// (Single-level float accumulation: this only feeds the randomized SVD init.)
-template <int L>
-__global__ void __launch_bounds__(256)
-svd_xv_kernel(const uint8_t* __restrict__ G, const float* __restrict__ f,
-              const float* __restrict__ scale, const float* __restrict__ V,
-              int64_t N, int64_t m_start, int64_t m_count, float* __restrict__ out)
+// svd_xv in the owner layout (see p_pass_own_kernel): each of the 128 threads owns SP
+// SNPs of one byte row and streams the individuals of its block's chunk; the V tile
+// ([j][L], a contiguous slice of V) is read as broadcast float4 loads, each feeding
+// 4 SP FMAs. Padding individuals have genotype 3 (x = 0) and zero V rows. With
+// grid.y > 1 the rows are atomically added (pre-zeroed).
+template <int L, int SP>
+__global__ void __launch_bounds__(128)
+svd_xv_own_kernel(const uint8_t* __restrict__ G, const float* __restrict__ f,
+                  const float* __restrict__ scale, const float* __restrict__ V,
+                  int64_t N, int64_t m_start, int64_t m_count, int tiles_per_chunk,
+                  bool accumulate, float* __restrict__ out)
 {
-    constexpr int TN = 128;
-    constexpr int ROWS = 8;
-    constexpr int SP = (L <= 32) ? 4 : 2;     // SNPs per thread
-    constexpr int GROUPS = 4 / SP;            // lane groups per warp
-    constexpr int STRIDE = 32 / GROUPS;       // individuals stride within a group
-    __shared__ float vs[L][TN];
-    __shared__ uint8_t gs[ROWS][TN];
+    static_assert(L % 4 == 0, "L must be a multiple of 4");
+    static_assert(SP == 1 || SP == 2 || SP == 4, "SP must be 1, 2 or 4");
+    constexpr int TN = SvdXvTile<L>::value;
+    constexpr int GW = TN / 4 + 1;
+    constexpr int RB = 32 * SP;
+    constexpr int TPR = 4 / SP;               // threads per byte row
+    __shared__ __align__(16) float vs[TN * L];
+    __shared__ uint32_t gs[RB * GW];
 
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int grp = lane / STRIDE;
-    const int nl = lane % STRIDE;
+    const int t = threadIdx.x;
+    const int rl = t / TPR;
+    const int sub = t % TPR;
+    const int shift = 2 * SP * sub;
     const int64_t n_rows_total = (m_count + 3) >> 2;
-    const int64_t n_blocks_m = (n_rows_total + ROWS - 1) / ROWS;
-
-    for (int64_t bm = blockIdx.x; bm < n_blocks_m; bm += gridDim.x) {
-        const int64_t row0 = bm * ROWS;
-        const int64_t row = row0 + warp;
-        const bool row_ok = row < n_rows_total;
-        float twof[SP];
-        bool valid[SP];
+    const int64_t row0 = (int64_t)blockIdx.x * RB;
+    const int64_t m_first = (row0 + rl) * 4 + sub * SP;
+    const bool any_valid = m_first < m_count;
+    const int n_tiles = (int)((N + TN - 1) / TN);
+    const int tile0 = blockIdx.y * tiles_per_chunk;
+    const int tile1 = min(n_tiles, tile0 + tiles_per_chunk);
+    float twof[SP];
 #pragma unroll
-        for (int s2 = 0; s2 < SP; ++s2) {
-            const int64_t m_local = row * 4 + grp * SP + s2;
-            valid[s2] = row_ok && m_local < m_count;
-            twof[s2] = valid[s2] ? 2.0f * f[m_start + m_local] : 0.0f;
+    for (int s = 0; s < SP; ++s)
+        twof[s] = (m_first + s < m_count) ? 2.0f * f[m_start + m_first + s] : 0.0f;
+
+    float acc[SP][L];
+#pragma unroll
+    for (int s = 0; s < SP; ++s)
+#pragma unroll
+        for (int l = 0; l < L; ++l) acc[s][l] = 0.0f;
+
+    for (int tile = tile0; tile < tile1; ++tile) {
+        const int64_t n0 = (int64_t)tile * TN;
+        const int tn = (int)min((int64_t)TN, N - n0);
+        __syncthreads();
+        {
+            const float4* src = reinterpret_cast<const float4*>(V + n0 * L);
+            float4* dst = reinterpret_cast<float4*>(vs);
+            const int nv = tn * (L / 4);
+            for (int idx = t; idx < TN * (L / 4); idx += 128)
+                dst[idx] = (idx < nv) ? __ldg(src + idx) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        float acc[SP][L];
-#pragma unroll
-        for (int s2 = 0; s2 < SP; ++s2)
-#pragma unroll
-            for (int l = 0; l < L; ++l) acc[s2][l] = 0.0f;
+        for (int idx = t; idx < RB * (TN / 4); idx += 128) {
+            const int r = idx / (TN / 4), w = idx % (TN / 4);
+            const int64_t gr = row0 + r;
+            uint32_t v = 0xFFFFFFFFu;
+            if (gr < n_rows_total) {
+                const uint8_t* src = G + gr * N + n0 + 4 * w;
+                const int left = tn - 4 * w;
+                if (left >= 4) {
+                    v = (uint32_t)__ldg(src) | ((uint32_t)__ldg(src + 1) << 8) |
+                        ((uint32_t)__ldg(src + 2) << 16) | ((uint32_t)__ldg(src + 3) << 24);
+                } else {
+                    for (int b = 0; b < left; ++b)
+                        v = (v & ~(0xFFu << (8 * b))) | ((uint32_t)__ldg(src + b) << (8 * b));
+                }
+            }
+            gs[r * GW + w] = v;
+        }
+        __syncthreads();
+        if (!any_valid) continue;
 
-        const int n_tiles = (int)((N + TN - 1) / TN);
-        int tile = (int)(bm % n_tiles);
-        for (int it = 0; it < n_tiles; ++it, tile = (tile + 1 == n_tiles) ? 0 : tile + 1) {
-            const int64_t n0 = (int64_t)tile * TN;
-            const int tn = (int)min((int64_t)TN, N - n0);
-            __syncthreads();
-            for (int idx = threadIdx.x; idx < L * TN; idx += blockDim.x) {
-                const int j = idx / L, l = idx % L;
-                vs[l][j] = (j < tn) ? __ldg(&V[(n0 + j) * L + l]) : 0.0f;
-            }
-            for (int idx = threadIdx.x; idx < ROWS * TN; idx += blockDim.x) {
-                const int r = idx / TN, j = idx % TN;
-                const int64_t gr = row0 + r;
-                gs[r][j] = (j < tn && gr < n_rows_total) ? __ldg(&G[gr * N + n0 + j]) : (uint8_t)0xFF;
-            }
-            __syncthreads();
-            if (!row_ok) continue;
-#pragma unroll 2
-            for (int j = nl; j < tn; j += STRIDE) {
-                const uint32_t byte = (uint32_t)gs[warp][j];
+        const int nw = (tn + 3) >> 2;
+        for (int w = 0; w < nw; ++w) {
+            const uint32_t gw = gs[rl * GW + w] >> shift;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
                 float x[SP];
 #pragma unroll
-                for (int s2 = 0; s2 < SP; ++s2) {
-                    const uint32_t g = (byte >> (2 * (grp * SP + s2))) & 3u;
-                    x[s2] = (g == 3u) ? 0.0f : ((float)g - twof[s2]);
+                for (int s = 0; s < SP; ++s) {
+                    const uint32_t g = (gw >> (8 * b + 2 * s)) & 3u;
+                    x[s] = (g == 3u) ? 0.0f : ((float)g - twof[s]);
                 }
+                const float4* v4 = reinterpret_cast<const float4*>(vs + (4 * w + b) * L);
 #pragma unroll
-                for (int l = 0; l < L; ++l) {
-                    const float v = vs[l][j];
+                for (int c = 0; c < L / 4; ++c) {
+                    const float4 v = v4[c];
 #pragma unroll
-                    for (int s2 = 0; s2 < SP; ++s2) acc[s2][l] = fmaf(x[s2], v, acc[s2][l]);
+                    for (int s = 0; s < SP; ++s) {
+                        acc[s][4 * c + 0] = fmaf(x[s], v.x, acc[s][4 * c + 0]);
+                        acc[s][4 * c + 1] = fmaf(x[s], v.y, acc[s][4 * c + 1]);
+                        acc[s][4 * c + 2] = fmaf(x[s], v.z, acc[s][4 * c + 2]);
+                        acc[s][4 * c + 3] = fmaf(x[s], v.w, acc[s][4 * c + 3]);
+                    }
                 }
             }
         }
-        // Reduce over the STRIDE lanes of each group.
+    }
 #pragma unroll
-        for (int s2 = 0; s2 < SP; ++s2)
+    for (int s = 0; s < SP; ++s) {
+        if (m_first + s >= m_count) continue;
+        const int64_t m = m_start + m_first + s;
+        const float sc = scale ? scale[m] : 1.0f;
+        float* o = out + m * L;
+        if (accumulate) {
 #pragma unroll
-            for (int l = 0; l < L; ++l) {
-                float r = acc[s2][l];
+            for (int l = 0; l < L; ++l) atomicAdd(&o[l], sc * acc[s][l]);
+        } else {
 #pragma unroll
-                for (int o = 1; o < STRIDE; o <<= 1) r += __shfl_xor_sync(0xffffffffu, r, o);
-                acc[s2][l] = r;
-            }
-#pragma unroll
-        for (int s2 = 0; s2 < SP; ++s2) {
-            if (!valid[s2]) continue;
-            const int64_t m = m_start + row * 4 + grp * SP + s2;
-            const float sc = scale ? scale[m] : 1.0f;
-#pragma unroll
-            for (int l = 0; l < L; ++l)
-                if ((l % STRIDE) == nl) out[m * L + l] = sc * acc[s2][l];
+            for (int l = 0; l < L; l += 4)
+                *reinterpret_cast<float4*>(o + l) =
+                    make_float4(sc * acc[s][l], sc * acc[s][l + 1], sc * acc[s][l + 2], sc * acc[s][l + 3]);
         }
     }
 }
 
-template <int L, int TILE>
+// svd_xtu with NI individuals per thread (n = block base + threadIdx.x + 128 j, so the
+// genotype byte loads stay coalesced): every broadcast float4 U load feeds 4 NI FMAs.
+// The U tile is zero padded to a multiple of 4 SNPs, so the 4 SNPs of a byte are
+// always processed unrolled (the padded SNPs contribute x * 0).
+template <int L, int TILE, int NI>
 __global__ void __launch_bounds__(128)
-svd_xtu_kernel(const uint8_t* __restrict__ G, const float* __restrict__ f,
-               const float* __restrict__ scale, const float* __restrict__ U,
-               int64_t N, int64_t m_start, int64_t m_count, int64_t snps_per_block,
-               double* __restrict__ out)
+svd_xtu_ni_kernel(const uint8_t* __restrict__ G, const float* __restrict__ f,
+                  const float* __restrict__ scale, const float* __restrict__ U,
+                  int64_t N, int64_t m_start, int64_t m_count, int64_t snps_per_block,
+                  double* __restrict__ out)
 {
-    static_assert(L % 4 == 0, "L must be a multiple of 4");
+    static_assert(L % 4 == 0 && TILE % 4 == 0, "L and TILE must be multiples of 4");
     __shared__ __align__(16) float Us[TILE][L];
     __shared__ float Fs[TILE];
 
-    const int64_t n = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const bool act = n < N;
+    const int64_t nb = (int64_t)blockIdx.x * (128 * NI) + threadIdx.x;
     const int64_t b0 = (int64_t)blockIdx.y * snps_per_block;
     const int64_t b1 = min(b0 + snps_per_block, m_count);
-
-    float acc[L];
+    bool act[NI];
 #pragma unroll
-    for (int l = 0; l < L; ++l) acc[l] = 0.0f;
+    for (int j = 0; j < NI; ++j) act[j] = nb + 128 * j < N;
+
+    float acc[NI][L];
+#pragma unroll
+    for (int j = 0; j < NI; ++j)
+#pragma unroll
+        for (int l = 0; l < L; ++l) acc[j][l] = 0.0f;
 
     for (int64_t t0 = b0; t0 < b1; t0 += TILE) {
         const int tl = (int)min((int64_t)TILE, b1 - t0);
+        const int tl4 = (tl + 3) & ~3;
         __syncthreads();
-        for (int idx = threadIdx.x; idx < tl * L; idx += blockDim.x) {
+        for (int idx = threadIdx.x; idx < tl4 * L; idx += blockDim.x) {
             const int i = idx / L, l = idx % L;
             const int64_t m = m_start + t0 + i;
-            Us[i][l] = U[m * L + l] * (scale ? scale[m] : 1.0f);
+            Us[i][l] = (i < tl) ? U[m * L + l] * (scale ? scale[m] : 1.0f) : 0.0f;
         }
-        for (int i = threadIdx.x; i < tl; i += blockDim.x) Fs[i] = 2.0f * f[m_start + t0 + i];
+        for (int i = threadIdx.x; i < tl4; i += blockDim.x) Fs[i] = (i < tl) ? 2.0f * f[m_start + t0 + i] : 0.0f;
         __syncthreads();
-        if (!act) continue;
-        for (int i0 = 0; i0 < tl; i0 += 4) {
-            const uint32_t byte = G[((t0 + i0) >> 2) * N + n];
-            const int sub = min(4, tl - i0);
-            for (int s2 = 0; s2 < sub; ++s2) {
-                const int i = i0 + s2;
-                const uint32_t g = (byte >> (2 * s2)) & 3u;
-                const float x = (g == 3u) ? 0.0f : ((float)g - Fs[i]);
-                const float4* u4 = reinterpret_cast<const float4*>(Us[i]);
+        for (int i0 = 0; i0 < tl4; i0 += 4) {
+            const uint8_t* grow = G + ((t0 + i0) >> 2) * N + nb;
+            uint32_t byte[NI];
+#pragma unroll
+            for (int j = 0; j < NI; ++j) byte[j] = act[j] ? (uint32_t)grow[128 * j] : 0xFFu;
+#pragma unroll
+            for (int s2 = 0; s2 < 4; ++s2) {
+                const float twof = Fs[i0 + s2];
+                float x[NI];
+#pragma unroll
+                for (int j = 0; j < NI; ++j) {
+                    const uint32_t g = (byte[j] >> (2 * s2)) & 3u;
+                    x[j] = (g == 3u) ? 0.0f : ((float)g - twof);
+                }
+                const float4* u4 = reinterpret_cast<const float4*>(Us[i0 + s2]);
 #pragma unroll
                 for (int c = 0; c < L / 4; ++c) {
                     const float4 v = u4[c];
-                    acc[4 * c + 0] = fmaf(x, v.x, acc[4 * c + 0]);
-                    acc[4 * c + 1] = fmaf(x, v.y, acc[4 * c + 1]);
-                    acc[4 * c + 2] = fmaf(x, v.z, acc[4 * c + 2]);
-                    acc[4 * c + 3] = fmaf(x, v.w, acc[4 * c + 3]);
+#pragma unroll
+                    for (int j = 0; j < NI; ++j) {
+                        acc[j][4 * c + 0] = fmaf(x[j], v.x, acc[j][4 * c + 0]);
+                        acc[j][4 * c + 1] = fmaf(x[j], v.y, acc[j][4 * c + 1]);
+                        acc[j][4 * c + 2] = fmaf(x[j], v.z, acc[j][4 * c + 2]);
+                        acc[j][4 * c + 3] = fmaf(x[j], v.w, acc[j][4 * c + 3]);
+                    }
                 }
             }
         }
     }
-    if (!act) return;
 #pragma unroll
-    for (int l = 0; l < L; ++l) atomicAdd(&out[n * L + l], (double)acc[l]);
+    for (int j = 0; j < NI; ++j) {
+        if (!act[j]) continue;
+        double* o = out + (nb + 128 * j) * L;
+#pragma unroll
+        for (int l = 0; l < L; ++l) atomicAdd(&o[l], (double)acc[j][l]);
+    }
 }
 
 // Allele frequencies: f[m] = sum_n g / (2 * #observed). One warp per byte row
@@ -987,9 +1038,9 @@ void q_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
 // outputs are accumulated atomically and the caller must zero the rows first.
 struct OwnGrid { dim3 grid; int tiles_per_chunk; bool accumulate; };
 
-OwnGrid own_grid(int64_t m_count, int64_t N, int sms) {
-    const int64_t bx = ((m_count + 3) / 4 + PO_RB - 1) / PO_RB;
-    const int64_t n_tiles = (N + PO_TN - 1) / PO_TN;
+OwnGrid own_grid(int64_t m_count, int64_t N, int sms, int tile_n = PO_TN, int rows = PO_RB) {
+    const int64_t bx = ((m_count + 3) / 4 + rows - 1) / rows;
+    const int64_t n_tiles = (N + tile_n - 1) / tile_n;
     int64_t ny = std::max<int64_t>(1, std::min<int64_t>(n_tiles, ((int64_t)sms * 8 + bx - 1) / bx));
     const int64_t tpc = (n_tiles + ny - 1) / ny;
     ny = (n_tiles + tpc - 1) / tpc;
@@ -1094,13 +1145,19 @@ void svd_xv(const torch::Tensor& G, const torch::Tensor& f, const torch::Tensor&
     const int64_t N = G.size(1);
     const int64_t L = V.size(1);
     TORCH_CHECK(V.size(0) == N && out.size(1) == L, "svd_xv shape mismatch");
+    TORCH_CHECK(out.is_contiguous() && reinterpret_cast<uintptr_t>(V.data_ptr<float>()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(out.data_ptr<float>()) % 16 == 0, "svd_xv needs 16-byte aligned V / out");
     const float* sp = scale.numel() ? scale.data_ptr<float>() : nullptr;
-    const int64_t n_rows = (m_count + 3) / 4;
-    const unsigned blocks = (unsigned)std::max<int64_t>(1, std::min<int64_t>((n_rows + 7) / 8, (int64_t)sm_count(G) * 64));
     auto stream = at::cuda::getCurrentCUDAStream();
-#define LAUNCH_XV(LL) svd_xv_kernel<LL><<<blocks, 256, 0, stream>>>(                                  \
-        G.data_ptr<uint8_t>(), f.data_ptr<float>(), sp, V.data_ptr<float>(), N, m_start, m_count,  \
-        out.data_ptr<float>())
+    const int sms = sm_count(G);
+#define LAUNCH_XV(LL) do {                                                                          \
+        using TL = SvdXvTile<LL>;                                                                   \
+        const OwnGrid og = own_grid(m_count, N, sms, TL::value, TL::rows);                          \
+        if (og.accumulate) out.narrow(0, m_start, m_count).zero_();                                 \
+        svd_xv_own_kernel<LL, TL::sp><<<og.grid, 128, 0, stream>>>(                                 \
+            G.data_ptr<uint8_t>(), f.data_ptr<float>(), sp, V.data_ptr<float>(), N, m_start,        \
+            m_count, og.tiles_per_chunk, og.accumulate, out.data_ptr<float>());                     \
+    } while (0)
     FK_DISPATCH_L(L, LAUNCH_XV);
 #undef LAUNCH_XV
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1114,15 +1171,21 @@ void svd_xtu(const torch::Tensor& G, const torch::Tensor& f, const torch::Tensor
     const int64_t L = U.size(1);
     TORCH_CHECK(out.scalar_type() == torch::kFloat64 && out.size(0) == N && out.size(1) == L, "svd_xtu shape mismatch");
     const float* sp = scale.numel() ? scale.data_ptr<float>() : nullptr;
-    const int64_t bx = (N + 127) / 128;
-    const int64_t spb = pick_snps_per_block(bx, m_count, sm_count(G), QTILE);
-    dim3 grid((unsigned)bx, (unsigned)((m_count + spb - 1) / spb));
     auto stream = at::cuda::getCurrentCUDAStream();
-#define LAUNCH_XTU(LL) svd_xtu_kernel<LL, QTILE><<<grid, 128, 0, stream>>>(                           \
-        G.data_ptr<uint8_t>(), f.data_ptr<float>(), sp, U.data_ptr<float>(), N, m_start, m_count, \
-        spb, out.data_ptr<double>())
+#define LAUNCH_XTU2(LL, NN) do {                                                                    \
+        const int64_t bx2 = (N + 128 * NN - 1) / (128 * NN);                                        \
+        const int64_t spb = pick_snps_per_block(bx2, m_count, sm_count(G), QTILE);                  \
+        dim3 grid((unsigned)bx2, (unsigned)((m_count + spb - 1) / spb));                            \
+        svd_xtu_ni_kernel<LL, QTILE, NN><<<grid, 128, 0, stream>>>(                                 \
+            G.data_ptr<uint8_t>(), f.data_ptr<float>(), sp, U.data_ptr<float>(), N, m_start,        \
+            m_count, spb, out.data_ptr<double>());                                                  \
+    } while (0)
+#define LAUNCH_XTU(LL) do {                                                                         \
+        if (LL <= 32) LAUNCH_XTU2(LL, 2); else LAUNCH_XTU2(LL, 1);                                  \
+    } while (0)
     FK_DISPATCH_L(L, LAUNCH_XTU);
 #undef LAUNCH_XTU
+#undef LAUNCH_XTU2
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

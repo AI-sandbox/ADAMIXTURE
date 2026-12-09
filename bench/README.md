@@ -21,6 +21,7 @@ Results are in [RESULTS.md](RESULTS.md).
 | `kexp/run_p_exp.py` + `kexp/p_exp.cu` | P-pass kernel layout experiments (tile sizes, warps per block, Q layout, SNPs per thread, precomputed q q^T, ablations), timed against the production kernel with a correctness check. |
 | `kexp/em_time.py` | Adam-EM statistics and P-pass times; `--nopin` builds a private copy without the `pin_reg` register barrier. |
 | `kexp/als_ops.py` | GPU ALS operations (target and covariance products, BVLS P / Q solves) timed in float64 vs. float32: `python bench/kexp/als_ops.py M N K`. |
+| `kexp/svd_time.py` | GPU randomized SVD: whole-SVD time (first call and warm), frequencies, and the X V / X^T U passes and small eigensolves: `python bench/kexp/svd_time.py --data sim.npz --k 5`. |
 | `slow_mode.py` | Structure of the BR-QN iterates: contraction rate per sweep, rank of the increment history, and 1-D log-likelihood scans along the slow direction. |
 
 Example:
