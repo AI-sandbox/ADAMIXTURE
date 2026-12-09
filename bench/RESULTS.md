@@ -65,3 +65,77 @@ Kernel times at 10k x 100k (ms), original float64 PyTorch -> fused:
 | SQP P solve | 0.5 | 7.0 | 38 -> 15 | 103 -> 26 |
 | Adam-EM statistics | 1190 -> 10.2 | | | |
 | randomized SVD (whole) | 279 -> 82 | | | |
+
+# New solver: `--algorithm sqpjump` (GPU)
+
+SQP block relaxation with adaptive slow-mode jumps (`adamixture/model/sqp_jump_gpu.py`).
+Measuring BR-QN on these problems (`bench/slow_mode.py`) shows that after a few sweeps the
+iterates move along essentially one direction (successive increments have cosine ~0.999) and
+shrink geometrically (rate rho ~ 0.91-0.97 per sweep). Each sqpjump iteration runs BR-QN's two
+SQP sweeps x -> x1 -> x2, estimates rho = <u, v>/<u, u> from the two increments, and jumps over
+the rest of the geometric tail: y = x2 + kappa * rho/(1 - rho) * (x2 - x1). In the spirit of
+Adam's per-run step size, kappa is an adaptive, remembered step multiplier: it grows after a clear
+gain and halves otherwise. A jump that gains more than tol costs a single log-likelihood
+evaluation. Otherwise the double sweep is evaluated too and the better point is kept. BR-QN
+evaluates two to five log-likelihoods per iteration. The module also supports a multi-mode
+version (secant history depth > 1, eigenvalue-clipped); depth 1 was fastest in every case
+except over-specified K, where it ties.
+
+Because its iterations are cheaper and gain a little less each in the slow tail, sqpjump stops
+when an iteration gains less than 0.3 * tol (BR-QN: tol). With that, it ends at or above
+BR-QN's log-likelihood on the K <= 5 sets below.
+
+End to end (`bench/bench.py`, same SVD + ALS start, RTX 4080 Laptop; brqn and sqpjump
+interleaved, two rounds, times in seconds):
+
+| Data (N x M) | K | brqn solver | sqpjump solver | brqn total | sqpjump total | Final log-lik (brqn / sqpjump) |
+|---|---|---|---|---|---|---|
+| 20k x 200k | 5 | 3.08-3.12 | 1.84 | 4.58-4.74 | 3.38-3.40 | -4134999591.444 / -4134999591.376 |
+| 10k x 100k | 5 | 0.58 | 0.51-0.52 | 1.32-1.35 | 1.27-1.34 | -1033397341.498 / -1033397341.392 |
+| 10k x 100k | 3 | 1.09 | 0.96-0.99 | 2.17-2.18 | 2.05-2.06 | -1044227398.251 / -1044227398.112 |
+| 3k x 30k, 10% missing | 5 | 0.32 | 0.26 | 0.96-0.97 | 0.97-0.99 | -88741419.202 / -88741419.200 |
+| 2k x 50k | 5 | 0.095 | 0.057 | 0.70 | 0.70 | -103306923.052 / -103306923.048 |
+| 2k x 50k | 2 | 0.147 | 0.146 | 0.96 | 0.93 | -105061113.599 / -105061113.608 |
+| 2k x 50k | 8 | 4.00 | 3.55 | 5.55 | 5.09 | -103210020.249 / -103210024.279 |
+
+Q accuracy vs. the simulated truth is identical (RMSE 0.00608 at 10k x 100k, 0.00439 at
+20k x 200k). Peak GPU memory is 8-26% lower (two flat history vectors instead of BR-QN's
+three-column U, V, U - V buffers). The solver gain is largest on large inputs, where every
+skipped log-likelihood pass is expensive (20k x 200k: 41% less solver time, 27% less total). On
+small inputs the total is dominated by SVD + ALS initialization.
+
+Over-specified K (K = 8 on K = 5 data) is the hard case. The likelihood is nearly flat along
+directions that split populations and every solver crawls. There, the point where |dLL| < tol
+fires moves by several units under small changes. Upstream BR-QN, for example, stopped 18.6
+below the current BR-QN on this set (table above). sqpjump ends 4 below BR-QN in 11% less time.
+
+Solver-only comparison from the same cached ALS start (`bench/opt_lab.py`, fastest of 3-4
+interleaved runs; `t->brqn` = time at which the run first reached BR-QN's final
+log-likelihood):
+
+| Data | K | brqn | sqpjump | d log-lik | sqpjump t->brqn |
+|---|---|---|---|---|---|
+| 20k x 200k | 5 | 3.02 | 1.82 | +0.07 | 1.63 |
+| 10k x 100k | 5 | 0.59 | 0.51 | +0.11 | 0.41 |
+| 10k x 100k | 3 | 1.09 | 0.99 | +0.14 | 0.97 |
+| 3k x 30k, missing | 5 | 0.43 | 0.30 | +0.22 | - |
+| 2k x 50k | 5 | 0.067 | 0.039 | +0.005 | 0.041 |
+
+Candidates tried in `bench/opt_lab.py` from the same start (10k x 100k, K = 5, brqn 0.57-0.68 s)
+before settling on the jump:
+
+| Candidate | Solver time | d log-lik vs brqn |
+|---|---|---|
+| Anderson acceleration (depth 2/4/8) | ~0.47 | +0.10, but -6.5 on the missing-data set and -641 at K = 8 |
+| Anderson + block/Adam-style diagonal preconditioning | 0.51-0.53 | slower than plain Anderson |
+| Nesterov with an Adam-style (second-moment) step | 0.66 | +0.003 |
+| SQUAREM | 0.82 | -0.08 |
+| Nesterov momentum with restart | 0.55 | -0.01 |
+| Adam-style SNR momentum on the SQP direction | 0.94 | -0.97 |
+| Per-coordinate Aitken extrapolation | fails | -1.0 to -4.8 |
+| Plain block relaxation | 1.02 | -1.6 |
+| EMA-smoothed rho (Adam-style first moment) for the jump | 0.56-1.5 | slower than raw rho everywhere |
+
+Thermal note for this laptop: sustained runs push the GPU to 80-84 C. One long benchmark
+session ended in a WHEA fatal-hardware-error reboot, so `opt_lab.py` now waits for the GPU to cool
+before each run (`--cool`, default 70 C; raise it if the idle temperature is higher).

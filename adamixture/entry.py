@@ -63,7 +63,7 @@ def build_parser(show_adam: bool = False) -> configargparse.ArgumentParser:
     general.add_argument('-t', '--threads', required=False, default=1, type=int, help='Number of CPU threads (default: 1).')
     general.add_argument('-s', '--seed', required=False, type=int, default=42, help='Random seed (default: 42).')
     general.add_argument('--device', required=False, default='cpu', choices=['cpu', 'gpu', 'mps'], help='Device to use (default: cpu).')
-    general.add_argument('--algorithm', choices=['brqn', 'adamem'], default='brqn', help='Solver: brqn (SQP + ZAL quasi-Newton) or adamem (Adam-EM) (default: brqn).')
+    general.add_argument('--algorithm', choices=['brqn', 'sqpjump', 'adamem'], default='brqn', help='Solver: brqn (SQP + ZAL quasi-Newton), sqpjump (SQP + adaptive slow-mode jumps; GPU, uses brqn on CPU) or adamem (Adam-EM) (default: brqn).')
     general.add_argument('--n_inits', type=int, default=1, help='Number of independent initializations; the run with the best log-likelihood is kept (default: 1).')
     general.add_argument('--cv', nargs='?', const=5, default=0, type=int, help='Enable V-fold cross-validation on genotype entries; V is 5 if no value is given (default: disabled).')
     general.add_argument('--no_freqs', action='store_true', default=False, help='Do not save the P (allele frequencies) matrix.')
@@ -384,7 +384,7 @@ def main() -> None:
         if not torch.backends.mps.is_available():
             log.error("    MPS requested via --device mps but MPS is not available.")
             sys.exit(1)
-        if args.algorithm == 'brqn':
+        if args.algorithm in ('brqn', 'sqpjump'):
             if args.k is not None and args.k > 32:
                 log.error(f"    Error: K={args.k} exceeds the current MPS BR-QN limit (MAX_K=32).")
                 sys.exit(1)

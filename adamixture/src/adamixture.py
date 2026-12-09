@@ -318,7 +318,8 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
         Q_init: "np.ndarray | torch.Tensor | None" = None,
         q_block: int | None = None,
         beta_als: float = 0.8,
-        als_starts: int = 3) -> "tuple[np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor]":
+        als_starts: int = 3,
+        solver: str = "brqn") -> "tuple[np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor]":
     """
     Description:
     Trains ADAMIXTURE for a single K value, using pre-computed SVD results.
@@ -361,6 +362,8 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
             outer run and reused by CV folds. If None, derived from K.
         beta_als (float): Momentum extrapolation factor for ALS.
         als_starts (int): ALS starts on the shared SVD; the best one is kept.
+        solver (str): Accelerator for the original algorithm: "brqn" (ZAL quasi-Newton) or
+            "sqpjump" (adaptive slow-mode jumps, GPU only; brqn on CPU).
 
     Returns:
         tuple: (P, Q) — numpy arrays on CPU, GPU tensors on CUDA/MPS.
@@ -392,6 +395,8 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
 
     if device_obj.type == 'cpu':
         if original:
+            if solver == "sqpjump":
+                log.info("    sqpjump runs on GPU only; using SQP + ZAL QN on CPU.")
             log.info("    SQP + ZAL QN running on CPU...\n")
             P, Q = optimize_original(G, P, Q, max_iter, K, M, N, rtol, Q_hist, patience,
                                      q_block=q_block)
@@ -401,7 +406,12 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
                                        check, K, M, N, lr_decay, min_lr, patience, tol_adam)
     else:
         dev_target = device_obj.torch_device if hasattr(device_obj, 'torch_device') else device_obj
-        if original:
+        if original and solver == "sqpjump":
+            from ..model.sqp_jump_gpu import optimize_jump_gpu
+            log.info(f"    SQP + slow-mode jumps running on GPU ({device_obj})...\n")
+            P, Q = optimize_jump_gpu(G, P, Q, max_iter, K, M, N, rtol, patience,
+                                     dev_target, chunk_size, threads_per_block)
+        elif original:
             from ..model.br_qn_gpu import optimize_original_gpu
             log.info(f"    SQP + ZAL QN running on GPU ({device_obj})...\n")
             P, Q = optimize_original_gpu(G, P, Q, max_iter, K, M, N, rtol, Q_hist,

@@ -6,7 +6,7 @@ reports the final log-likelihood (float64, computed on CPU for a common yardstic
 and accuracy vs. the simulated truth.
 
 Usage:
-  python bench/bench.py --data sim.npz --k 5 [--algorithm brqn|adamem] [--save out.npz]
+  python bench/bench.py --data sim.npz --k 5 [--algorithm brqn|sqpjump|adamem] [--save out.npz]
 """
 import argparse
 import json
@@ -67,7 +67,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
     ap.add_argument("--k", type=int, default=5)
-    ap.add_argument("--algorithm", default="brqn", choices=["brqn", "adamem"])
+    ap.add_argument("--algorithm", default="brqn", choices=["brqn", "sqpjump", "adamem"])
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--chunk_size", type=int, default=8192)
     ap.add_argument("--max_iter", type=int, default=10000)
@@ -109,7 +109,7 @@ def main():
 
     t = time.time()
     device_obj, tpb, f, U, S, V, G = setup(G, N, M, K, a.seed, 5, 1e-1, a.chunk_size, a.device,
-                                           original=(a.algorithm == "brqn"), init_original="svd")
+                                           original=(a.algorithm != "adamem"), init_original="svd")
     sync()
     times["setup_svd"] = time.time() - t
 
@@ -124,8 +124,8 @@ def main():
     n_lines0 = len(cap.lines)
     P, Q = train_k(G, N, M, K, None, None, None, None, a.seed, 0.005, 0.80, 0.88, 1e-8,
                    a.max_iter, 5, 1000, 1e-4, 0.5, 1e-4, a.chunk_size, 3, 0.1,
-                   device_obj, tpb, original=(a.algorithm == "brqn"), rtol=0.1, Q_hist=3,
-                   init_original="svd", P_init=P0, Q_init=Q0)
+                   device_obj, tpb, original=(a.algorithm != "adamem"), rtol=0.1, Q_hist=3,
+                   init_original="svd", P_init=P0, Q_init=Q0, solver=a.algorithm)
     sync()
     times["solver"] = time.time() - t
     times["total"] = time.time() - t0

@@ -6,7 +6,7 @@ Results are in [RESULTS.md](RESULTS.md).
 | Script | Purpose |
 |---|---|
 | `simulate.py` | Simulate a packed genotype matrix with known P / Q (`--n --m --k --out`). |
-| `bench.py` | End-to-end run (setup + SVD, ALS, solver) for one K; prints phase times, final log-likelihood and Q RMSE vs. the truth. `--algorithm brqn\|adamem`, `--device gpu\|cpu`, `--threads` (CPU), `--json` appends a result line. |
+| `bench.py` | End-to-end run (setup + SVD, ALS, solver) for one K; prints phase times, final log-likelihood and Q RMSE vs. the truth. `--algorithm brqn\|sqpjump\|adamem`, `--device gpu\|cpu`, `--threads` (CPU), `--json` appends a result line. |
 | `micro.py` | GPU per-kernel timings (Q pass, P pass, log-likelihood, SQP solves) and accuracy against the float64 PyTorch reference. |
 | `micro_cpu.py` | CPU per-kernel timings (Q SQP update, P SQP update, log-likelihood); `--save` / `--compare` keep and compare the updated P / Q. |
 | `check_em.py` | Fused GPU Adam-EM statistics vs. the reference `em_batch_math`. |
@@ -16,12 +16,15 @@ Results are in [RESULTS.md](RESULTS.md).
 | `check_cpu_em.py` | Fused vs. original CPU EM, Adam-EM and EM-target steps. |
 | `svd_cpu.py` | CPU randomized SVD timing (`ADAMIXTURE_CPU_FAST=0` for the original chunked BLAS passes). |
 | `prof_als.py`, `time_als_parts.py` | ALS initialisation profiling. |
+| `opt_lab.py` | GPU optimizer lab: candidate solvers (BR-QN, sqpjump, rank-1 and multi-mode jumps, Anderson, SQUAREM, Nesterov, Adam-style momentum, ...) from one cached ALS start; reports solver time, iterations, exact final log-likelihood vs. BR-QN and the time to reach BR-QN's final value. `--variants` takes `[label, algo, kwargs]` triples, `--repeat` interleaves runs, `--cool` waits for the GPU to cool. |
+| `slow_mode.py` | Structure of the BR-QN iterates: contraction rate per sweep, rank of the increment history, and 1-D log-likelihood scans along the slow direction. |
 
 Example:
 
 ```bash
 python bench/simulate.py --n 10000 --m 100000 --k 5 --out sim.npz
 python bench/bench.py --data sim.npz --k 5                                   # GPU
+python bench/bench.py --data sim.npz --k 5 --algorithm sqpjump               # GPU, slow-mode-jump solver
 ADAMIXTURE_FUSED=0 python bench/bench.py --data sim.npz --k 5                # original PyTorch path
 python bench/bench.py --data sim.npz --k 5 --device cpu --threads 16         # CPU
 ADAMIXTURE_CPU_FAST=0 python bench/bench.py --data sim.npz --k 5 --device cpu --threads 16  # original CPU kernels
