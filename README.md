@@ -220,7 +220,7 @@ Key arguments:
 
 | Argument &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
 |---|---|---|
-| `--algorithm` | `brqn` | Solver: SQP + ZAL quasi-Newton (`brqn`), SQP + adaptive slow-mode jumps (`sqpjump`, GPU; faster on large inputs, uses `brqn` on CPU; the MPS path is untested) or Adam-EM (`adamem`). |
+| `--algorithm` | `brqn` | Solver: SQP + ZAL quasi-Newton (`brqn`), SQP + adaptive slow-mode jumps (`sqpjump`; faster on large GPU inputs, about even with `brqn` on CPU; the MPS path is untested) or Adam-EM (`adamem`). |
 | `--init` | `svd` | Initialization: SVD+ALS (`svd`) or random EM priming (`random`). |
 | `--tol` | `0.1` | BR-QN convergence tolerance on the log-likelihood change. Adam-EM uses `--tol_adam` (default `0.1`). |
 | `--max_iter` | `10000` | Maximum solver iterations (BR-QN or Adam-EM). |
@@ -260,7 +260,7 @@ The ADAMIXTURE [paper](https://doi.org/10.1093/bioinformatics/btag236) introduce
 
 In the current implementation, the default is `--algorithm brqn`. Empirical benchmarking showed that block relaxation with ZAL quasi-Newton acceleration, when paired with our improved SVD+ALS initialization, reaches high-quality solutions in fewer iterations and better wall-clock time. For that reason, BR-QN is the default solver, while Adam-EM remains available for experimentation and reproducibility. Adam-EM tuning parameters are documented in [Troubleshooting and Tips](docs/troubleshooting.md).
 
-On GPU, `--algorithm sqpjump` runs the same SQP block sweeps as BR-QN but replaces the quasi-Newton step with an adaptive jump along the slow mode of the iteration. It estimates the per-sweep contraction rate rho from two successive increments and skips the remaining geometric tail rho / (1 - rho). The step multiplier adapts across iterations, Adam-style: it grows after gains and halves after misses. Most iterations need one log-likelihood evaluation instead of BR-QN's two to five. On the simulated benchmark sets with K up to the true K it ends at or above BR-QN's final log-likelihood with 10-40% less solver time, most on large inputs. With over-specified K (K = 8 on K = 5 data) it is 11% faster but stops about 4 log-likelihood units lower; see [bench/RESULTS.md](bench/RESULTS.md).
+`--algorithm sqpjump` runs the same SQP block sweeps as BR-QN but replaces the quasi-Newton step with an adaptive jump along the slow mode of the iteration. It estimates the per-sweep contraction rate rho from two successive increments and skips the remaining geometric tail rho / (1 - rho). The step multiplier adapts across iterations, Adam-style: it grows after gains and halves after misses. Most iterations need one log-likelihood evaluation instead of BR-QN's two to five. On the simulated GPU benchmark sets with 3 <= K <= 5 it ends within 0.06 log-likelihood units of BR-QN's final value or above it. It uses 6-36% less solver time there, and 33% less on the largest input (20k x 200k). At K = 2 and with over-specified K (K = 8 on K = 5 data) it is no faster. On CPU it is about even with BR-QN; see [bench/RESULTS.md](bench/RESULTS.md).
 
 
 ## Troubleshooting and Tips

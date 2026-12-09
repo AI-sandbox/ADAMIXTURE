@@ -60,13 +60,37 @@ Kernel times at 10k x 100k (ms), original float64 PyTorch -> fused:
 | | K=5 | K=8 | K=12 | K=16 |
 |---|---|---|---|---|
 | Q pass (grad + Hessian) | ~940 -> 7.5 | 13.4 | 25.7 | 43.6 |
-| P pass (grad + Hessian) | ~1970 -> 9.6 | 29.2 | 27.3 | 40.2 |
+| P pass (grad + Hessian) | ~1970 -> 9.6 -> 5.3 | 29.2 -> 8.7 | 27.3 -> 15.1 | 40.2 -> 21.6 |
 | log-likelihood | ~357 -> 7.0 | 7.4 | 10.1 | 14.3 |
 | SQP P solve | 0.5 | 7.0 | 38 -> 15 | 103 -> 26 |
-| Adam-EM statistics | 1190 -> 10.2 | | | |
+| Adam-EM statistics | 1190 -> 10.2 -> 9.4 | 27.7 -> 11.0 | 21.5 -> 14.2 | |
 | randomized SVD (whole) | 279 -> 82 | | | |
 
-# New solver: `--algorithm sqpjump` (GPU)
+The second arrow is the later P-side kernel round (`bench/kexp/`). The P pass and the Adam-EM A/B
+pass now use an owner layout that mirrors the Q pass. Each thread owns one SNP, keeps float P and
+1 - P in registers, and streams individuals, reading the Q tile as broadcast float4 loads; the
+earlier kernels split each SNP over 8 lanes and combined them with shuffles. Most of the gain came
+from the SASS. Under register pressure, nvcc rematerialised float(P) and float(1 - P) inside the
+hot loop from the float64 P (a DADD plus F2F conversions per genotype). FP64 runs at 1/64 rate on
+this GPU, so the P pass was 2-4x slower than its arithmetic for K >= 5. An empty `asm volatile`
+barrier (`pin_reg`) now keeps them in registers. The pin alone gave K = 8 24.5 -> 12.3 ms; the
+owner layout took it to 8.7 ms. Every K from 2 to 16 is 1.2-1.6x faster than the pinned old
+layout (K = 3: 4.8 -> 3.5 ms). `tests/test_fused_snp_passes.py` checks both passes against float64
+references for K = 1-16, with odd shapes, missing data, chunking and the split-individual grid.
+Brqn solver times after this round: 20k x 200k K5 3.10 -> 2.23 s, 10k x 100k K5 0.58 -> 0.49 s,
+10k x 100k K3 1.09 -> 0.97 s, missing-data set 0.32 -> 0.26 s, 2k x 50k K8 4.00 -> 2.99 s.
+
+Other P-side layouts tried (`bench/kexp/p_exp.cu`) on the tiled kernel:
+- Q tiles of 128-1024 individuals.
+- 4-16 warps per block.
+- Interleaved Q.
+- Register caps.
+- 2 or 4 SNPs per thread.
+- Precomputed q_k q_l products in shared memory.
+
+None of these beat the pinned owner layout with 1 SNP per thread and 256-individual tiles.
+
+# New solver: `--algorithm sqpjump` (GPU and CPU)
 
 SQP block relaxation with adaptive slow-mode jumps (`adamixture/model/sqp_jump_gpu.py`).
 Measuring BR-QN on these problems (`bench/slow_mode.py`) shows that after a few sweeps the
@@ -82,32 +106,44 @@ version (secant history depth > 1, eigenvalue-clipped); depth 1 was fastest in e
 except over-specified K, where it ties.
 
 Because its iterations are cheaper and gain a little less each in the slow tail, sqpjump stops
-when an iteration gains less than 0.3 * tol (BR-QN: tol). With that, it ends at or above
-BR-QN's log-likelihood on the K <= 5 sets below.
+when an iteration gains less than 0.3 * tol (BR-QN: tol).
 
 End to end (`bench/bench.py`, same SVD + ALS start, RTX 4080 Laptop; brqn and sqpjump
-interleaved, two rounds, times in seconds):
+interleaved, two rounds, times in seconds; with the faster P-pass kernels above, which speed up
+both solvers):
 
 | Data (N x M) | K | brqn solver | sqpjump solver | brqn total | sqpjump total | Final log-lik (brqn / sqpjump) |
 |---|---|---|---|---|---|---|
-| 20k x 200k | 5 | 3.08-3.12 | 1.84 | 4.58-4.74 | 3.38-3.40 | -4134999591.444 / -4134999591.376 |
-| 10k x 100k | 5 | 0.58 | 0.51-0.52 | 1.32-1.35 | 1.27-1.34 | -1033397341.498 / -1033397341.392 |
-| 10k x 100k | 3 | 1.09 | 0.96-0.99 | 2.17-2.18 | 2.05-2.06 | -1044227398.251 / -1044227398.112 |
-| 3k x 30k, 10% missing | 5 | 0.32 | 0.26 | 0.96-0.97 | 0.97-0.99 | -88741419.202 / -88741419.200 |
-| 2k x 50k | 5 | 0.095 | 0.057 | 0.70 | 0.70 | -103306923.052 / -103306923.048 |
-| 2k x 50k | 2 | 0.147 | 0.146 | 0.96 | 0.93 | -105061113.599 / -105061113.608 |
-| 2k x 50k | 8 | 4.00 | 3.55 | 5.55 | 5.09 | -103210020.249 / -103210024.279 |
+| 20k x 200k | 5 | 2.23-2.24 | 1.49-1.53 | 3.65-3.74 | 2.97-3.10 | -4134999591.686 / -4134999591.373 |
+| 10k x 100k | 5 | 0.49 | 0.41-0.42 | 1.21-1.24 | 1.16-1.18 | -1033397341.499 / -1033397341.392 |
+| 10k x 100k | 3 | 0.97-0.99 | 0.92 | 2.02-2.03 | 1.96 | -1044227398.251 / -1044227398.308 |
+| 3k x 30k, 10% missing | 5 | 0.26 | 0.21-0.22 | 0.86-0.90 | 0.82-0.83 | -88741419.808 / -88741419.109 |
+| 2k x 50k | 5 | 0.074-0.085 | 0.050-0.052 | 0.65-0.67 | 0.60-0.64 | -103306923.052 / -103306923.048 |
+| 2k x 50k | 2 | 0.12-0.13 | 0.16 | 0.87-0.92 | 0.92-0.93 | -105061113.390 / -105061113.403 |
+| 2k x 50k | 8 | 2.98-3.00 | 3.06-3.10 | 4.43-4.44 | 4.49-4.52 | -103210021.239 / -103210019.096 |
 
+Final log-likelihoods are reproducible run to run. sqpjump ends within 0.06 of BR-QN or above it.
 Q accuracy vs. the simulated truth is identical (RMSE 0.00608 at 10k x 100k, 0.00439 at
-20k x 200k). Peak GPU memory is 8-26% lower (two flat history vectors instead of BR-QN's
+20k x 200k). Peak GPU memory is 8-33% lower (two flat history vectors instead of BR-QN's
 three-column U, V, U - V buffers). The solver gain is largest on large inputs, where every
-skipped log-likelihood pass is expensive (20k x 200k: 41% less solver time, 27% less total). On
-small inputs the total is dominated by SVD + ALS initialization.
+skipped log-likelihood pass is expensive (20k x 200k: 33% less solver time, 19% less total). With
+the faster kernels the gap narrowed elsewhere: 6-36% on the other K <= 5 sets. sqpjump is slower
+at K = 2 (twice the iterations of BR-QN) and ties at K = 8. On small inputs the total is dominated
+by SVD + ALS initialization.
 
 Over-specified K (K = 8 on K = 5 data) is the hard case. The likelihood is nearly flat along
 directions that split populations and every solver crawls. There, the point where |dLL| < tol
 fires moves by several units under small changes. Upstream BR-QN, for example, stopped 18.6
-below the current BR-QN on this set (table above). sqpjump ends 4 below BR-QN in 11% less time.
+below the current BR-QN on this set (table above). Before the kernel round sqpjump ended 4 below
+BR-QN in 11% less time; it now ends 2.1 above it in 2% more time.
+
+On CPU (`adamixture/model/sqp_jump.py`, 16 threads), sqpjump is roughly neutral versus BR-QN:
+
+| Data | Solver time |
+|---|---|
+| 2k x 50k K5 | 0.68 vs 0.66 s |
+| 3k x 30k missing | 9.64 vs 10.20 s (+0.43 log-lik) |
+| 10k x 100k K5 | 7.94 vs 7.50 s (10 vs 8 iterations, +0.035 log-lik) |
 
 Solver-only comparison from the same cached ALS start (`bench/opt_lab.py`, fastest of 3-4
 interleaved runs; `t->brqn` = time at which the run first reached BR-QN's final

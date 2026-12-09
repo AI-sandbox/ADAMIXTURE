@@ -17,6 +17,9 @@ Results are in [RESULTS.md](RESULTS.md).
 | `svd_cpu.py` | CPU randomized SVD timing (`ADAMIXTURE_CPU_FAST=0` for the original chunked BLAS passes). |
 | `prof_als.py`, `time_als_parts.py` | ALS initialisation profiling. |
 | `opt_lab.py` | GPU optimizer lab: candidate solvers (BR-QN, sqpjump, rank-1 and multi-mode jumps, Anderson, SQUAREM, Nesterov, Adam-style momentum, ...) from one cached ALS start; reports solver time, iterations, exact final log-likelihood vs. BR-QN and the time to reach BR-QN's final value. `--variants` takes `[label, algo, kwargs]` triples, `--repeat` interleaves runs, `--cool` waits for the GPU to cool. |
+| `chunk_scan.py` | Fused GPU Q pass, P pass and log-likelihood times vs. the SNP chunk size, interleaved. |
+| `kexp/run_p_exp.py` + `kexp/p_exp.cu` | P-pass kernel layout experiments (tile sizes, warps per block, Q layout, SNPs per thread, precomputed q q^T, ablations), timed against the production kernel with a correctness check. |
+| `kexp/em_time.py` | Adam-EM statistics and P-pass times; `--nopin` builds a private copy without the `pin_reg` register barrier. |
 | `slow_mode.py` | Structure of the BR-QN iterates: contraction rate per sweep, rank of the increment history, and 1-D log-likelihood scans along the slow direction. |
 
 Example:

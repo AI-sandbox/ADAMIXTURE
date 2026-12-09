@@ -1,0 +1,98 @@
+"""Fused CUDA SNP passes (P-side gradient/Hessian, Adam-EM A/B) vs. float64 references.
+
+Covers shapes that exercise tile padding (N not a multiple of 4 or of the 256-individual
+tile), partial byte rows (M not a multiple of 4), missing genotypes, host-side chunking
+(m_start > 0) and the split-individual grid (few SNP blocks -> atomic accumulation).
+"""
+import numpy as np
+import pytest
+
+torch = pytest.importorskip('torch')
+
+from adamixture.model import fused_gpu  # noqa: E402
+from adamixture.src import utils  # noqa: E402
+from adamixture.src.compat import Device  # noqa: E402
+from adamixture.src.utils_c import pack_genotypes  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')
+
+
+@pytest.fixture(scope='module')
+def dev():
+    utils.load_extensions(Device('cuda'))
+    if not utils._FUSED_AVAILABLE:
+        pytest.skip('fused CUDA kernels unavailable')
+    return torch.device('cuda')
+
+
+def make(M, N, K, seed):
+    rng = np.random.default_rng(seed)
+    g = rng.integers(0, 3, (M, N)).astype(np.uint8)
+    g[rng.random((M, N)) < 0.05] = 3
+    packed = np.zeros(((M + 3) // 4, N), dtype=np.uint8)
+    pack_genotypes(g.ctypes.data, packed.ctypes.data, M, N, packed.shape[0])
+    P = rng.uniform(1e-3, 1 - 1e-3, (M, K))
+    Q = rng.dirichlet([0.7] * K, N)
+    return g, packed, P, Q
+
+
+def reference_p(g, P, Q):
+    obs = g != 3
+    gf = np.where(obs, g, 0).astype(np.float64)
+    g2 = np.where(obs, 2.0 - g, 0.0)
+    h = np.maximum(P @ Q.T, 1e-10)
+    omh = np.maximum((1 - P) @ Q.T, 1e-10)
+    ca, cb = gf / h, g2 / omh
+    Xtz = (ca - cb) @ Q
+    W = ca / h + cb / omh
+    XtX = np.stack([(W * Q[:, k]) @ Q for k in range(Q.shape[1])], axis=1)
+    return XtX, Xtz
+
+
+def reference_ab(g, P, Q):
+    obs = g != 3
+    gf = np.where(obs, g, 0).astype(np.float64)
+    g2 = np.where(obs, 2.0 - g, 0.0)
+    lo, hi = 1e-5, 1 - 1e-5
+    h = np.clip(P @ Q.T, lo, hi)
+    omh = np.clip((1 - P) @ Q.T, lo, hi)
+    return (gf / h) @ Q, (g2 / omh) @ Q
+
+
+def rel_err(a, b):
+    return np.abs(a - b).max() / np.abs(b).max()
+
+
+# (M, N), odd everywhere. Small M gives few 128-SNP blocks, so the individuals are split
+# over grid.y (atomic accumulation); M = 60001 fills the GPU with SNP blocks (grid.y = 1).
+SHAPES = [(1001, 777), (130, 5003), (6143, 259), (60001, 301)]
+
+
+@pytest.mark.parametrize('M,N', SHAPES)
+@pytest.mark.parametrize('K', [1, 2, 5, 8, 11, 16])
+@pytest.mark.parametrize('chunk', [0, 256])
+def test_p_grad_hess_matches_reference(dev, M, N, K, chunk):
+    g, packed, P, Q = make(M, N, K, seed=M + N + K)
+    XtX_ref, Xtz_ref = reference_p(g, P, Q.astype(np.float32).astype(np.float64))
+    Gt = torch.from_numpy(packed)
+    Gt = Gt.to(dev) if chunk == 0 else Gt  # a host-resident G is streamed in chunks
+    Pt, Qt = torch.tensor(P, device=dev), torch.tensor(Q, device=dev)
+    XtX = torch.full((M, K, K), 7.0, dtype=torch.float64, device=dev)
+    Xtz = torch.full((M, K), 7.0, dtype=torch.float64, device=dev)
+    fused_gpu.p_grad_hess(Gt, Pt, Qt, M, XtX, Xtz, chunk or M)
+    assert rel_err(XtX.cpu().numpy(), XtX_ref) < 2e-5
+    assert rel_err(Xtz.cpu().numpy(), Xtz_ref) < 2e-5
+
+
+@pytest.mark.parametrize('M,N', SHAPES)
+@pytest.mark.parametrize('K', [1, 3, 8, 16])
+def test_em_ab_matches_reference(dev, M, N, K):
+    g, packed, P, Q = make(M, N, K, seed=3 * M + N + K)
+    A_ref, B_ref = reference_ab(g, P, Q.astype(np.float32).astype(np.float64))
+    Pt, Qt = torch.tensor(P, device=dev), torch.tensor(Q, device=dev)
+    A = torch.full((M, K), 7.0, dtype=torch.float64, device=dev)
+    B = torch.full((M, K), 7.0, dtype=torch.float64, device=dev)
+    T = torch.empty((N, K), dtype=torch.float64, device=dev)
+    fused_gpu.em_stats(torch.from_numpy(packed).to(dev), Pt, Qt, M, A, B, T, M)
+    assert rel_err(A.cpu().numpy(), A_ref) < 2e-5
+    assert rel_err(B.cpu().numpy(), B_ref) < 2e-5

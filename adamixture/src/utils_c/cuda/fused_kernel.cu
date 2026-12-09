@@ -38,6 +38,12 @@ __device__ __forceinline__ float fast_rcp(float x) {
     return fmaf(r, fmaf(-x, r, 1.0f), r);
 }
 
+// Opaque register barrier. Kernels that keep float(P) and float(1 - P) in registers
+// across a long loop must pin them: otherwise, under register pressure, nvcc
+// rematerialises them inside the loop from the float64 P (DADD + F2F per element; FP64
+// runs at 1/64 rate on consumer GPUs), which made the P pass 2-4x slower for K >= 5.
+__device__ __forceinline__ void pin_reg(float& x) { asm volatile("" : "+f"(x)); }
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
@@ -206,18 +212,11 @@ q_pass_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
     }
 }
 
-// Tiled P pass (GEMM-like): a block owns TM = 32 SNPs (8 byte rows) and streams
-// all individuals in tiles of TN, staging the Q tile and the packed genotype tile
-// in shared memory so each Q value fetched from L2 is reused by 32 SNPs.
-// Thread layout: warp w covers byte row w (4 SNPs) x 8 individual lanes, i.e.
-// lane = snp_in_row * 8 + nl. Each thread accumulates one SNP over its lane's
-// individuals, then the 8 individual lanes are combined with shuffles and written
-// in double.
-// Gradient terms change sign (they cancel near convergence), so they are summed in
-// two levels: a float partial per tile, then a float sum of the tile partials.
-// Hessian terms are all >= 0, so plain float accumulation is benign; for K <= 8 it
-// also uses two levels (K <= 7), for larger K a single level keeps the accumulators in
-// registers (two levels need 2 * K(K+1)/2 of them and spill at K = 16).
+// P pass accumulation: gradient terms change sign (they cancel near convergence), so
+// they are summed in two levels: a float partial per individual tile, then a float sum
+// of the tile partials. Hessian terms are all >= 0, so plain float accumulation is
+// benign; for K <= 7 it also uses two levels, for larger K a single level keeps the
+// accumulators in registers.
 template <int K, int NA>
 __device__ __forceinline__ void hess_acc(float (&h)[NA], const float (&tq)[K], const float (&q)[K]) {
     static_assert(NA >= K * (K + 1) / 2, "Hessian accumulator too small");
@@ -228,81 +227,114 @@ __device__ __forceinline__ void hess_acc(float (&h)[NA], const float (&tq)[K], c
         for (int l = k; l < K; ++l) { h[a] = fmaf(tq[k], q[l], h[a]); ++a; }
 }
 
+// Owner-layout SNP passes (P pass, Adam-EM A/B pass), the mirror of q_pass_kernel:
+// each of the 128 threads owns one SNP (float P and 1 - P pinned in registers) and
+// streams the individuals of its block's chunk in tiles of PO_TN. The Q tile is stored
+// interleaved [j][KP] and read as broadcast float4 loads (every lane reads the same
+// individual); the genotype tile is stored as 32-bit words (4 individuals) with one
+// padding word per row, so the 8 byte rows a warp touches hit distinct banks. No
+// cross-lane reduction is needed. Blocks along y split the individuals when there are
+// too few SNP blocks to fill the GPU; the results are then atomically added into
+// zeroed rows (see own_grid).
+constexpr int PO_TN = 256;
+constexpr int PO_RB = 32;              // byte rows per block (128 SNPs)
+constexpr int PO_GW = PO_TN / 4 + 1;   // padded 32-bit words per genotype row
+
+// Stage individuals [n0, n0 + tn) of Q (interleaved, zero padded) and of byte rows
+// [row0, row0 + PO_RB) of G (padding = 0xFF = missing) into shared memory.
 template <int K>
-__global__ void __launch_bounds__(256)
-p_pass_tiled_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
-                    const float* __restrict__ Qt, int64_t N, int64_t m_start, int64_t m_count,
-                    double* __restrict__ XtX, double* __restrict__ Xtz)
+__device__ __forceinline__ void own_stage_tile(const uint8_t* __restrict__ G,
+                                               const float* __restrict__ Qt, int64_t N,
+                                               int64_t n0, int tn, int64_t row0,
+                                               int64_t n_rows_total, float* qs, uint32_t* gs) {
+    constexpr int KP = KPad<K>::value;
+    const int t = threadIdx.x;
+    for (int idx = t; idx < KP * PO_TN; idx += 128) {
+        const int k = idx / PO_TN, j = idx % PO_TN;
+        qs[j * KP + k] = (k < K && j < tn) ? __ldg(&Qt[(int64_t)k * N + n0 + j]) : 0.0f;
+    }
+    for (int idx = t; idx < PO_RB * (PO_TN / 4); idx += 128) {
+        const int r = idx / (PO_TN / 4), w = idx % (PO_TN / 4);
+        const int64_t gr = row0 + r;
+        uint32_t v = 0xFFFFFFFFu;
+        if (gr < n_rows_total) {
+            const uint8_t* src = G + gr * N + n0 + 4 * w;
+            const int left = tn - 4 * w;
+            if (left >= 4) {
+                v = (uint32_t)__ldg(src) | ((uint32_t)__ldg(src + 1) << 8) |
+                    ((uint32_t)__ldg(src + 2) << 16) | ((uint32_t)__ldg(src + 3) << 24);
+            } else {
+                for (int b = 0; b < left; ++b)
+                    v = (v & ~(0xFFu << (8 * b))) | ((uint32_t)__ldg(src + b) << (8 * b));
+            }
+        }
+        gs[r * PO_GW + w] = v;
+    }
+}
+
+template <int K>
+__global__ void __launch_bounds__(128)
+p_pass_own_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
+                  const float* __restrict__ Qt, int64_t N, int64_t m_start, int64_t m_count,
+                  int tiles_per_chunk, double* __restrict__ XtX, double* __restrict__ Xtz)
 {
     constexpr int A = K * (K + 1) / 2;
-    constexpr int V = A + K;
-    constexpr bool HS2 = (K <= 7);    // two-level Hessian accumulation
-    constexpr int TN = 256;
-    constexpr int ROWS = 8;           // byte rows per block -> 32 SNPs
-    __shared__ float qs[K][TN];
-    __shared__ uint8_t gs[ROWS][TN];
+    constexpr int KP = KPad<K>::value;
+    constexpr bool HS2 = (K <= 7);
+    constexpr int TN = PO_TN;
+    __shared__ __align__(16) float qs[TN * KP];
+    __shared__ uint32_t gs[PO_RB * PO_GW];
 
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int sub = lane >> 3;        // SNP within the byte row (0..3)
-    const int nl = lane & 7;          // individual lane (0..7)
+    const int t = threadIdx.x;
+    const int rl = t >> 2;
+    const int shift = 2 * (t & 3);
     const int64_t n_rows_total = (m_count + 3) >> 2;
-    const int64_t n_blocks_m = (n_rows_total + ROWS - 1) / ROWS;
+    const int64_t row0 = (int64_t)blockIdx.x * PO_RB;
+    const int64_t m_local = (row0 + rl) * 4 + (t & 3);
+    const bool valid = m_local < m_count;
+    const int n_tiles = (int)((N + TN - 1) / TN);
+    const int tile0 = blockIdx.y * tiles_per_chunk;
+    const int tile1 = min(n_tiles, tile0 + tiles_per_chunk);
 
-    for (int64_t bm = blockIdx.x; bm < n_blocks_m; bm += gridDim.x) {
-        const int64_t row0 = bm * ROWS;
-        const int64_t row = row0 + warp;
-        const int64_t m_local = row * 4 + sub;
-        const bool valid = (row < n_rows_total) && (m_local < m_count);
-
-        float p[K], o[K];
+    float p[K], o[K];
 #pragma unroll
-        for (int k = 0; k < K; ++k) {
-            const double pv = valid ? __ldg(&P[(m_start + m_local) * K + k]) : 0.5;
-            p[k] = (float)pv;
-            o[k] = (float)(1.0 - pv);
+    for (int k = 0; k < K; ++k) {
+        const double pv = valid ? __ldg(&P[(m_start + m_local) * K + k]) : 0.5;
+        p[k] = (float)pv;
+        o[k] = (float)(1.0 - pv);
+        pin_reg(p[k]);
+        pin_reg(o[k]);
+    }
+    float g_out[K], h_out[A];
+#pragma unroll
+    for (int k = 0; k < K; ++k) g_out[k] = 0.0f;
+#pragma unroll
+    for (int a = 0; a < A; ++a) h_out[a] = 0.0f;
+
+    for (int tile = tile0; tile < tile1; ++tile) {
+        const int64_t n0 = (int64_t)tile * TN;
+        const int tn = (int)min((int64_t)TN, N - n0);
+        __syncthreads();
+        own_stage_tile<K>(G, Qt, N, n0, tn, row0, n_rows_total, qs, gs);
+        __syncthreads();
+        if (!valid) continue;
+
+        float g_in[K];
+        float h_in[HS2 ? A : 1];
+#pragma unroll
+        for (int k = 0; k < K; ++k) g_in[k] = 0.0f;
+        if constexpr (HS2) {
+#pragma unroll
+            for (int a = 0; a < A; ++a) h_in[a] = 0.0f;
         }
-        float g_out[K], h_out[A];
+        const int nw = (tn + 3) >> 2;
+        for (int w = 0; w < nw; ++w) {
+            const uint32_t gw = gs[rl * PO_GW + w] >> shift;
 #pragma unroll
-        for (int k = 0; k < K; ++k) g_out[k] = 0.0f;
-#pragma unroll
-        for (int a2 = 0; a2 < A; ++a2) h_out[a2] = 0.0f;
-
-        // Stagger the tile order per block so blocks do not all read the same Q/G
-        // lines at the same moment.
-        const int n_tiles = (int)((N + TN - 1) / TN);
-        int tile = (int)(bm % n_tiles);
-        for (int it = 0; it < n_tiles; ++it, tile = (tile + 1 == n_tiles) ? 0 : tile + 1) {
-            const int64_t n0 = (int64_t)tile * TN;
-            const int tn = (int)min((int64_t)TN, N - n0);
-            __syncthreads();
-            for (int idx = threadIdx.x; idx < K * TN; idx += blockDim.x) {
-                const int k = idx / TN, j = idx % TN;
-                qs[k][j] = (j < tn) ? __ldg(&Qt[(int64_t)k * N + n0 + j]) : 0.0f;
-            }
-            for (int idx = threadIdx.x; idx < ROWS * TN; idx += blockDim.x) {
-                const int r = idx / TN, j = idx % TN;
-                const int64_t gr = row0 + r;
-                gs[r][j] = (j < tn && gr < n_rows_total) ? __ldg(&G[gr * N + n0 + j]) : (uint8_t)0xFF;
-            }
-            __syncthreads();
-            if (!valid) continue;
-
-            float g_in[K];
-            float h_in[HS2 ? A : 1];
-#pragma unroll
-            for (int k = 0; k < K; ++k) g_in[k] = 0.0f;
-            if constexpr (HS2) {
-#pragma unroll
-                for (int a2 = 0; a2 < A; ++a2) h_in[a2] = 0.0f;
-            }
-            const int shift = 2 * sub;
-#pragma unroll 4
-            for (int j = nl; j < tn; j += 8) {
-                const uint32_t g = ((uint32_t)gs[warp][j] >> shift) & 3u;
+            for (int b = 0; b < 4; ++b) {
                 float q[K];
-#pragma unroll
-                for (int k = 0; k < K; ++k) q[k] = qs[k][j];
+                load_row<K>(qs + (4 * w + b) * KP, q);
+                const uint32_t g = (gw >> (8 * b)) & 3u;
                 float h = 0.0f, omh = 0.0f;
 #pragma unroll
                 for (int k = 0; k < K; ++k) {
@@ -320,63 +352,48 @@ p_pass_tiled_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
                 const float ca = gf * ih;
                 const float cb = g2 * io;
                 const float c = ca - cb;
-                const float w = fmaf(ca, ih, cb * io);
+                const float wgt = fmaf(ca, ih, cb * io);
                 float tq[K];
 #pragma unroll
                 for (int k = 0; k < K; ++k) {
                     g_in[k] = fmaf(c, q[k], g_in[k]);
-                    tq[k] = w * q[k];
+                    tq[k] = wgt * q[k];
                 }
                 if constexpr (HS2) hess_acc<K>(h_in, tq, q);
                 else hess_acc<K>(h_out, tq, q);
             }
-#pragma unroll
-            for (int k = 0; k < K; ++k) g_out[k] += g_in[k];
-            if constexpr (HS2) {
-#pragma unroll
-                for (int a2 = 0; a2 < A; ++a2) h_out[a2] += h_in[a2];
-            }
         }
+#pragma unroll
+        for (int k = 0; k < K; ++k) g_out[k] += g_in[k];
+        if constexpr (HS2) {
+#pragma unroll
+            for (int a = 0; a < A; ++a) h_out[a] += h_in[a];
+        }
+    }
 
-        // Combine the 8 individual lanes of each SNP (lanes differ in the low 3 bits).
+    if (!valid) return;
+    const bool acc = gridDim.y > 1;
+    const int64_t m = m_start + m_local;
 #pragma unroll
-        for (int k = 0; k < K; ++k) {
-            float r = g_out[k];
-            r += __shfl_xor_sync(0xffffffffu, r, 1);
-            r += __shfl_xor_sync(0xffffffffu, r, 2);
-            r += __shfl_xor_sync(0xffffffffu, r, 4);
-            g_out[k] = r;
-        }
+    for (int k = 0; k < K; ++k) {
+        if (acc) atomicAdd(&Xtz[m * K + k], (double)g_out[k]);
+        else Xtz[m * K + k] = (double)g_out[k];
+    }
+    int a = 0;
 #pragma unroll
-        for (int a2 = 0; a2 < A; ++a2) {
-            float r = h_out[a2];
-            r += __shfl_xor_sync(0xffffffffu, r, 1);
-            r += __shfl_xor_sync(0xffffffffu, r, 2);
-            r += __shfl_xor_sync(0xffffffffu, r, 4);
-            h_out[a2] = r;
-        }
-        if (valid) {
-            const int64_t m = m_start + m_local;
-            // Spread the V stores over the 8 lanes of this SNP.
+    for (int k = 0; k < K; ++k) {
 #pragma unroll
-            for (int k = 0; k < K; ++k)
-                if (((A + k) & 7) == nl) Xtz[m * K + k] = (double)g_out[k];
-            int a2 = 0;
-#pragma unroll
-            for (int k = 0; k < K; ++k) {
-#pragma unroll
-                for (int l = k; l < K; ++l) {
-                    if ((a2 & 7) == nl) {
-                        const double val = (double)h_out[a2];
-                        XtX[(m * K + k) * K + l] = val;
-                        XtX[(m * K + l) * K + k] = val;
-                    }
-                    ++a2;
-                }
+        for (int l = k; l < K; ++l) {
+            const double v = (double)h_out[a++];
+            if (acc) {
+                atomicAdd(&XtX[(m * K + k) * K + l], v);
+                if (l != k) atomicAdd(&XtX[(m * K + l) * K + k], v);
+            } else {
+                XtX[(m * K + k) * K + l] = v;
+                XtX[(m * K + l) * K + k] = v;
             }
         }
     }
-    (void)V;
 }
 
 // --------------------------------------------------------------------------------
@@ -505,7 +522,7 @@ loglik_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
 //   rec = clamp(P Q^T, 1e-5, 1-1e-5); a = g/rec, b = (2-g)/(1-rec)  (masked)
 //   A[m,k] = sum_n a Q_nk ; B[m,k] = sum_n b Q_nk
 //   T[n,k] = sum_m (a - b) P_mk + b = sum_m a P_mk + b (1 - P_mk)
-// A/B use the tiled P-pass geometry, T the Q-pass geometry (NI individuals per
+// A/B use the owner-layout P-pass geometry, T the Q-pass geometry (NI individuals per
 // thread). The T kernel can also count observed genotypes per individual.
 // --------------------------------------------------------------------------------
 constexpr float EM_LO = 1e-5f;
@@ -593,71 +610,62 @@ em_t_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
     }
 }
 
-// Tiled A/B pass: same geometry as p_pass_tiled_kernel, with 2K accumulators.
+// Adam-EM A/B pass in the owner layout (see p_pass_own_kernel), with 2K accumulators
+// summed in two levels (per tile, then across tiles).
 template <int K>
-__global__ void __launch_bounds__(256)
-em_ab_tiled_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
-                   const float* __restrict__ Qt, int64_t N, int64_t m_start, int64_t m_count,
-                   double* __restrict__ Aout, double* __restrict__ Bout)
+__global__ void __launch_bounds__(128)
+em_ab_own_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
+                 const float* __restrict__ Qt, int64_t N, int64_t m_start, int64_t m_count,
+                 int tiles_per_chunk, double* __restrict__ Aout, double* __restrict__ Bout)
 {
     constexpr int V = 2 * K;
-    constexpr int TN = 256;
-    constexpr int ROWS = 8;
-    __shared__ float qs[K][TN];
-    __shared__ uint8_t gs[ROWS][TN];
+    constexpr int KP = KPad<K>::value;
+    __shared__ __align__(16) float qs[PO_TN * KP];
+    __shared__ uint32_t gs[PO_RB * PO_GW];
 
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int sub = lane >> 3;
-    const int nl = lane & 7;
+    const int t = threadIdx.x;
+    const int rl = t >> 2;
+    const int shift = 2 * (t & 3);
     const int64_t n_rows_total = (m_count + 3) >> 2;
-    const int64_t n_blocks_m = (n_rows_total + ROWS - 1) / ROWS;
+    const int64_t row0 = (int64_t)blockIdx.x * PO_RB;
+    const int64_t m_local = (row0 + rl) * 4 + (t & 3);
+    const bool valid = m_local < m_count;
+    const int n_tiles = (int)((N + PO_TN - 1) / PO_TN);
+    const int tile0 = blockIdx.y * tiles_per_chunk;
+    const int tile1 = min(n_tiles, tile0 + tiles_per_chunk);
 
-    for (int64_t bm = blockIdx.x; bm < n_blocks_m; bm += gridDim.x) {
-        const int64_t row0 = bm * ROWS;
-        const int64_t row = row0 + warp;
-        const int64_t m_local = row * 4 + sub;
-        const bool valid = (row < n_rows_total) && (m_local < m_count);
-
-        float p[K], o[K];
+    float p[K], o[K];
 #pragma unroll
-        for (int k = 0; k < K; ++k) {
-            const double pv = valid ? __ldg(&P[(m_start + m_local) * K + k]) : 0.5;
-            p[k] = (float)pv;
-            o[k] = (float)(1.0 - pv);
-        }
-        float acc_out[V];
+    for (int k = 0; k < K; ++k) {
+        const double pv = valid ? __ldg(&P[(m_start + m_local) * K + k]) : 0.5;
+        p[k] = (float)pv;
+        o[k] = (float)(1.0 - pv);
+        pin_reg(p[k]);
+        pin_reg(o[k]);
+    }
+    float acc_out[V];
 #pragma unroll
-        for (int v = 0; v < V; ++v) acc_out[v] = 0.0f;
+    for (int v = 0; v < V; ++v) acc_out[v] = 0.0f;
 
-        const int n_tiles = (int)((N + TN - 1) / TN);
-        int tile = (int)(bm % n_tiles);
-        for (int it = 0; it < n_tiles; ++it, tile = (tile + 1 == n_tiles) ? 0 : tile + 1) {
-            const int64_t n0 = (int64_t)tile * TN;
-            const int tn = (int)min((int64_t)TN, N - n0);
-            __syncthreads();
-            for (int idx = threadIdx.x; idx < K * TN; idx += blockDim.x) {
-                const int k = idx / TN, j = idx % TN;
-                qs[k][j] = (j < tn) ? __ldg(&Qt[(int64_t)k * N + n0 + j]) : 0.0f;
-            }
-            for (int idx = threadIdx.x; idx < ROWS * TN; idx += blockDim.x) {
-                const int r = idx / TN, j = idx % TN;
-                const int64_t gr = row0 + r;
-                gs[r][j] = (j < tn && gr < n_rows_total) ? __ldg(&G[gr * N + n0 + j]) : (uint8_t)0xFF;
-            }
-            __syncthreads();
-            if (!valid) continue;
+    for (int tile = tile0; tile < tile1; ++tile) {
+        const int64_t n0 = (int64_t)tile * PO_TN;
+        const int tn = (int)min((int64_t)PO_TN, N - n0);
+        __syncthreads();
+        own_stage_tile<K>(G, Qt, N, n0, tn, row0, n_rows_total, qs, gs);
+        __syncthreads();
+        if (!valid) continue;
 
-            float acc[V];
+        float acc[V];
 #pragma unroll
-            for (int v = 0; v < V; ++v) acc[v] = 0.0f;
-            const int shift = 2 * sub;
-#pragma unroll 4
-            for (int j = nl; j < tn; j += 8) {
-                const uint32_t g = ((uint32_t)gs[warp][j] >> shift) & 3u;
+        for (int v = 0; v < V; ++v) acc[v] = 0.0f;
+        const int nw = (tn + 3) >> 2;
+        for (int w = 0; w < nw; ++w) {
+            const uint32_t gw = gs[rl * PO_GW + w] >> shift;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
                 float q[K];
-#pragma unroll
-                for (int k = 0; k < K; ++k) q[k] = qs[k][j];
+                load_row<K>(qs + (4 * w + b) * KP, q);
+                const uint32_t g = (gw >> (8 * b)) & 3u;
                 float h = 0.0f, omh = 0.0f;
 #pragma unroll
                 for (int k = 0; k < K; ++k) {
@@ -677,26 +685,22 @@ em_ab_tiled_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
                     acc[K + k] = fmaf(cb, q[k], acc[K + k]);
                 }
             }
-#pragma unroll
-            for (int v = 0; v < V; ++v) acc_out[v] += acc[v];
         }
+#pragma unroll
+        for (int v = 0; v < V; ++v) acc_out[v] += acc[v];
+    }
 
+    if (!valid) return;
+    const bool add = gridDim.y > 1;
+    const int64_t m = m_start + m_local;
 #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            float r = acc_out[v];
-            r += __shfl_xor_sync(0xffffffffu, r, 1);
-            r += __shfl_xor_sync(0xffffffffu, r, 2);
-            r += __shfl_xor_sync(0xffffffffu, r, 4);
-            acc_out[v] = r;
-        }
-        if (valid) {
-            const int64_t m = m_start + m_local;
-#pragma unroll
-            for (int v = 0; v < V; ++v) {
-                if ((v & 7) != nl) continue;
-                if (v < K) Aout[m * K + v] = (double)acc_out[v];
-                else Bout[m * K + (v - K)] = (double)acc_out[v];
-            }
+    for (int k = 0; k < K; ++k) {
+        if (add) {
+            atomicAdd(&Aout[m * K + k], (double)acc_out[k]);
+            atomicAdd(&Bout[m * K + k], (double)acc_out[K + k]);
+        } else {
+            Aout[m * K + k] = (double)acc_out[k];
+            Bout[m * K + k] = (double)acc_out[K + k];
         }
     }
 }
@@ -706,7 +710,7 @@ em_ab_tiled_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
 //   svd_xv : out[m, l]  = scale_m * sum_n x_mn V[n, l]        (V: N x L, row-major)
 //   svd_xtu: out[n, l] += sum_m x_mn scale_m U[m, l]          (U: M x L, global rows)
 // scale may be null (= 1). L is padded to a bucket; padded columns are zero.
-// svd_xv uses the tiled P-pass geometry, svd_xtu the Q-pass geometry.
+// svd_xv uses a tiled SNP-block geometry (32 SNPs per block), svd_xtu the Q-pass geometry.
 // --------------------------------------------------------------------------------
 // svd_xv: a block owns 8 byte rows (32 SNPs), one warp per byte row. Each thread
 // handles SP SNPs of its byte (SP = 4 for L <= 32, else 2) over individuals
@@ -978,18 +982,33 @@ void q_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Grid for the owner-layout SNP passes: 128 SNPs per block along x; the individuals
+// are split over y when there are fewer than ~8 SNP blocks per SM, in which case the
+// outputs are accumulated atomically and the caller must zero the rows first.
+struct OwnGrid { dim3 grid; int tiles_per_chunk; bool accumulate; };
+
+OwnGrid own_grid(int64_t m_count, int64_t N, int sms) {
+    const int64_t bx = ((m_count + 3) / 4 + PO_RB - 1) / PO_RB;
+    const int64_t n_tiles = (N + PO_TN - 1) / PO_TN;
+    int64_t ny = std::max<int64_t>(1, std::min<int64_t>(n_tiles, ((int64_t)sms * 8 + bx - 1) / bx));
+    const int64_t tpc = (n_tiles + ny - 1) / ny;
+    ny = (n_tiles + tpc - 1) / tpc;
+    return {dim3((unsigned)bx, (unsigned)ny), (int)tpc, ny > 1};
+}
+
 // Writes XtX (M x K x K) / Xtz (M x K) rows [m_start, m_start + m_count).
 void p_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Tensor& Qt,
                  int64_t m_start, int64_t m_count, torch::Tensor XtX, torch::Tensor Xtz) {
     const int64_t K = P.size(1);
     check_inputs(G, P, Qt, m_start, m_count, K);
     const int64_t N = G.size(1);
-    const int64_t n_rows = (m_count + 3) / 4;
     auto stream = at::cuda::getCurrentCUDAStream();
-    const int sms = sm_count(G);
-    const int64_t mblocks = (n_rows + 7) / 8;  // 8 byte rows = 32 SNPs per block
-    const unsigned blocks = (unsigned)std::min<int64_t>(mblocks, (int64_t)sms * 64);
-#define LAUNCH_P(KK) p_pass_tiled_kernel<KK><<<blocks, 256, 0, stream>>>(                               G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,                   m_count, XtX.data_ptr<double>(), Xtz.data_ptr<double>())
+    const OwnGrid og = own_grid(m_count, N, sm_count(G));
+    if (og.accumulate) {
+        XtX.narrow(0, m_start, m_count).zero_();
+        Xtz.narrow(0, m_start, m_count).zero_();
+    }
+#define LAUNCH_P(KK) p_pass_own_kernel<KK><<<og.grid, 128, 0, stream>>>(                                  G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,                   m_count, og.tiles_per_chunk, XtX.data_ptr<double>(), Xtz.data_ptr<double>())
     FK_DISPATCH_K(K, LAUNCH_P);
 #undef LAUNCH_P
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1022,8 +1041,11 @@ void em_stats(const torch::Tensor& G, const torch::Tensor& P, const torch::Tenso
     const int64_t N = G.size(1);
     auto stream = at::cuda::getCurrentCUDAStream();
     const int sms = sm_count(G);
-    const int64_t n_rows = (m_count + 3) / 4;
-    const unsigned blocks_ab = (unsigned)std::min<int64_t>((n_rows + 7) / 8, (int64_t)sms * 64);
+    const OwnGrid og = own_grid(m_count, N, sms);
+    if (og.accumulate) {
+        Aout.narrow(0, m_start, m_count).zero_();
+        Bout.narrow(0, m_start, m_count).zero_();
+    }
     double* cptr = C.numel() > 0 ? C.data_ptr<double>() : nullptr;
     const int ni = env_int("ADAMIXTURE_ENI", K <= 8 ? 2 : 1);
 #define LAUNCH_ET(KK, NN) do {                                                                  \
@@ -1035,9 +1057,9 @@ void em_stats(const torch::Tensor& G, const torch::Tensor& P, const torch::Tenso
             m_count, spb, T.data_ptr<double>(), cptr);                                           \
     } while (0)
 #define LAUNCH_E(KK) do {                                                                       \
-        em_ab_tiled_kernel<KK><<<blocks_ab, 256, 0, stream>>>(                                   \
+        em_ab_own_kernel<KK><<<og.grid, 128, 0, stream>>>(                                       \
             G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,       \
-            m_count, Aout.data_ptr<double>(), Bout.data_ptr<double>());                          \
+            m_count, og.tiles_per_chunk, Aout.data_ptr<double>(), Bout.data_ptr<double>());      \
         if (ni >= 2) LAUNCH_ET(KK, 2); else LAUNCH_ET(KK, 1);                                    \
     } while (0)
     FK_DISPATCH_K(K, LAUNCH_E);

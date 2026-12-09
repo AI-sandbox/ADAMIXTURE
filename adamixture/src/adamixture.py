@@ -363,7 +363,7 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
         beta_als (float): Momentum extrapolation factor for ALS.
         als_starts (int): ALS starts on the shared SVD; the best one is kept.
         solver (str): Accelerator for the original algorithm: "brqn" (ZAL quasi-Newton) or
-            "sqpjump" (adaptive slow-mode jumps, GPU only; brqn on CPU).
+            "sqpjump" (adaptive slow-mode jumps).
 
     Returns:
         tuple: (P, Q) — numpy arrays on CPU, GPU tensors on CUDA/MPS.
@@ -394,9 +394,11 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
         del U, S, V
 
     if device_obj.type == 'cpu':
-        if original:
-            if solver == "sqpjump":
-                log.info("    sqpjump runs on GPU only; using SQP + ZAL QN on CPU.")
+        if original and solver == "sqpjump":
+            from ..model.sqp_jump import optimize_jump
+            log.info("    SQP + slow-mode jumps running on CPU...\n")
+            P, Q = optimize_jump(G, P, Q, max_iter, K, M, N, rtol, patience, q_block=q_block)
+        elif original:
             log.info("    SQP + ZAL QN running on CPU...\n")
             P, Q = optimize_original(G, P, Q, max_iter, K, M, N, rtol, Q_hist, patience,
                                      q_block=q_block)
