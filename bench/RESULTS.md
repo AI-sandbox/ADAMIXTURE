@@ -90,6 +90,42 @@ Other P-side layouts tried (`bench/kexp/p_exp.cu`) on the tiled kernel:
 
 None of these beat the pinned owner layout with 1 SNP per thread and 256-individual tiles.
 
+## GPU ALS initialisation
+
+After the kernel rounds, ALS (3 random starts by default) cost about as much as the solver. Each
+ALS iteration is a few skinny GEMMs and two bounded least-squares solves. In float64 each GEMM took
+0.3-0.6 ms on this GPU (FP64 is 1/64 rate). At 10k x 100k K5 one start ran 54 iterations in
+0.154 s. Three changes (`bench/kexp/als_ops.py` times the individual operations):
+
+1. **Float32 products.** On CUDA, the V^T Q, Z (V^T Q), P^T (w P) and V (Z^T P) products now run
+   in float32 and are cast back to float64. The K x K systems, the BVLS solves, the iterates and
+   the convergence test stay in float64. For example, the P target went from 0.48 to 0.06 ms. MPS
+   already ran the whole ALS in float32.
+2. **BVLS.** The batched solver inverted A with `linalg_inv_ex` and formed the unconstrained
+   solution with a float64 matmul before its kernel ran (0.53 ms for the P solve). Now a one-block
+   Gauss-Jordan kernel inverts A and each row's thread forms its own unconstrained start (0.23 ms).
+   The new kernel also copies its inputs to contiguous memory; the old one read non-contiguous B
+   as if it were contiguous. `tests/test_bvls_cuda.py` checks the KKT conditions for K = 1-64,
+   compares against `torch.linalg.solve` when no bound is active, and covers non-contiguous inputs.
+3. **Deferred convergence check.** The RMSE of iteration i is copied to pinned memory without
+   blocking and read after iteration i + 1 has been queued. The host therefore no longer stalls the
+   GPU every iteration. The iterate kept, and the stopping iteration, are the same as before.
+
+One start at 10k x 100k K5: 0.154 -> 0.065 s, still 54 iterations. ALS phase in `bench.py` (s):
+
+| Data (N x M) | K | Before | After |
+|---|---|---|---|
+| 20k x 200k | 5 | 0.84 | 0.32-0.37 |
+| 10k x 100k | 5 | 0.47 | 0.18-0.20 |
+| 10k x 100k | 3 | 0.78 | 0.26 |
+| 2k x 50k   | 8 | 1.27 | 0.47-0.51 |
+
+The float32 products change the initial point slightly: the initial log-likelihood is a few
+units higher at 10k and 20k. Final log-likelihoods move within the solvers' stopping noise
+(20k K5 brqn -4134999591.69 -> -.42, sqpjump -.37 -> -.34). K = 8 on 2k x 50k is chaotic
+either way (brqn -103209978, sqpjump -103210049). The randomized SVD (0.2-0.8 s) is now the
+largest part of initialisation.
+
 # New solver: `--algorithm sqpjump` (GPU and CPU)
 
 SQP block relaxation with adaptive slow-mode jumps (`adamixture/model/sqp_jump_gpu.py`).

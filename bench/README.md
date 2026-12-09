@@ -20,6 +20,7 @@ Results are in [RESULTS.md](RESULTS.md).
 | `chunk_scan.py` | Fused GPU Q pass, P pass and log-likelihood times vs. the SNP chunk size, interleaved. |
 | `kexp/run_p_exp.py` + `kexp/p_exp.cu` | P-pass kernel layout experiments (tile sizes, warps per block, Q layout, SNPs per thread, precomputed q q^T, ablations), timed against the production kernel with a correctness check. |
 | `kexp/em_time.py` | Adam-EM statistics and P-pass times; `--nopin` builds a private copy without the `pin_reg` register barrier. |
+| `kexp/als_ops.py` | GPU ALS operations (target and covariance products, BVLS P / Q solves) timed in float64 vs. float32: `python bench/kexp/als_ops.py M N K`. |
 | `slow_mode.py` | Structure of the BR-QN iterates: contraction rate per sweep, rank of the increment history, and 1-D log-likelihood scans along the slow direction. |
 
 Example:
