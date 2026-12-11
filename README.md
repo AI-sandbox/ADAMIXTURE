@@ -253,7 +253,7 @@ Divide by `2^30` for GiB and allow headroom for runtime overhead, CV, and multi-
 ## Solvers
 
 - **`brqn`** *(default)*: SQP block relaxation with ZAL quasi-Newton acceleration; fast and reliable across CPU and GPU.
-- **`sqpjump`**: SQP block relaxation with adaptive slow-mode jumps; typically requires one log-likelihood evaluation per iteration and is faster than `brqn` on large GPU inputs (`K >= 3`), and roughly even on CPU.
+- **`sqpjump`**: SQP block relaxation with adaptive slow-mode jumps; typically requires one log-likelihood evaluation per iteration and is faster than `brqn` on large GPU inputs, and roughly even on CPU.
 - **`adamem`**: Adam-EM first-order optimizer from the original [paper](https://doi.org/10.1093/bioinformatics/btag236), kept for reproducibility (see [Troubleshooting and Tips](docs/troubleshooting.md) for tuning options).
 
 
@@ -263,7 +263,6 @@ Common issues and platform notes:
 - **macOS**: Install `libomp` via Homebrew (`brew install libomp`) before compiling.
 - **Windows**: Pre-compiled wheels are provided on PyPI (`pip install adamixture`). If compiling from source (`pip install -e .`), install [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) with **Desktop development with C++**.
 - **CUDA**: Set `CUDA_HOME` or install `nvcc` via Conda (`conda install -c nvidia nvcc`).
-- **Adam-EM options**: only relevant with `--algorithm adamem`, so they are hidden from `--help`; list them with `adamixture --help-adam` (or `adamixture-supervised --help-adam`).
 
 → [Full documentation](docs/troubleshooting.md)
 
