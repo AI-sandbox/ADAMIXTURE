@@ -218,7 +218,7 @@ Key arguments:
 
 | Argument &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
 |---|---|---|
-| `--algorithm` | `brqn` | Solver: SQP + ZAL quasi-Newton (`brqn`), SQP + adaptive slow-mode jumps (`sqpjump`; faster on large GPU inputs, about even with `brqn` on CPU; the MPS path is untested) or Adam-EM (`adamem`). |
+| `--algorithm` | `brqn` | Solver: SQP + ZAL quasi-Newton (`brqn`, default), SQP + adaptive slow-mode jumps (`sqpjump`, experimental; faster on GPUs), or Adam-EM (`adamem`). |
 | `--init` | `svd` | Initialization: SVD+ALS (`svd`) or random EM priming (`random`). |
 | `--tol` | `0.1` | BR-QN convergence tolerance on the log-likelihood change. Adam-EM uses `--tol_adam` (default `0.1`). |
 | `--max_iter` | `10000` | Maximum solver iterations (BR-QN or Adam-EM). |
@@ -249,7 +249,7 @@ Divide by `2^30` for GiB and allow headroom for runtime overhead, CV, and multi-
 ## Solvers
 
 - **`brqn`** *(default)*: SQP block relaxation with ZAL quasi-Newton acceleration; fast and reliable across CPU and GPU.
-- **`sqpjump`**: SQP block relaxation with adaptive slow-mode jumps; typically requires one log-likelihood evaluation per iteration and is faster than `brqn` on large GPU inputs, and roughly even on CPU.
+- **`sqpjump`** *(experimental)*: SQP block relaxation with adaptive slow-mode jumps; typically requires one log-likelihood evaluation per iteration and is faster than `brqn` on GPUs.
 - **`adamem`**: Adam-EM first-order optimizer from the original [paper](https://doi.org/10.1093/bioinformatics/btag236), kept for reproducibility (see [Troubleshooting and Tips](docs/troubleshooting.md) for tuning options).
 
 

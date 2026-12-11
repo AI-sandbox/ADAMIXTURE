@@ -63,7 +63,7 @@ def build_parser(show_adam: bool = False) -> configargparse.ArgumentParser:
     general.add_argument('-t', '--threads', required=False, default=1, type=int, help='Number of CPU threads (default: 1).')
     general.add_argument('-s', '--seed', required=False, type=int, default=42, help='Random seed (default: 42).')
     general.add_argument('--device', required=False, default='cpu', choices=['cpu', 'gpu', 'mps'], help='Device to use (default: cpu).')
-    general.add_argument('--algorithm', choices=['brqn', 'sqpjump', 'adamem'], default='brqn', help='Solver: brqn (SQP + ZAL quasi-Newton), sqpjump (SQP + adaptive slow-mode jumps; fastest on large GPU inputs) or adamem (Adam-EM) (default: brqn).')
+    general.add_argument('--algorithm', choices=['brqn', 'sqpjump', 'adamem'], default='brqn', help='Solver: brqn (SQP + ZAL quasi-Newton, default), sqpjump (experimental; faster on GPUs), or adamem (Adam-EM).')
     general.add_argument('--n_inits', type=int, default=1, help='Number of independent initializations; the run with the best log-likelihood is kept (default: 1).')
     general.add_argument('--cv', nargs='?', const=5, default=0, type=int, help='Enable V-fold cross-validation on genotype entries; V is 5 if no value is given (default: disabled).')
     general.add_argument('--no_freqs', action='store_true', default=False, help='Do not save the P (allele frequencies) matrix.')
