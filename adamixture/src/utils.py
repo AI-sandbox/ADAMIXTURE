@@ -1059,7 +1059,6 @@ def _load_extension_cached(name: str, src: str, cuda_flags: list, cpp_flags: lis
 
 
 _FUSED_AVAILABLE = False
-FUSED_MAX_K = 16
 
 
 def fused_enabled(G: Any, K: int) -> bool:
@@ -1067,7 +1066,7 @@ def fused_enabled(G: Any, K: int) -> bool:
     Description:
     True when the fused packed-genotype CUDA kernels can be used: the extension
     loaded, G is a 2-bit packed uint8 tensor (on CUDA, or on CPU for streaming)
-    and K is within the templated range. Set ADAMIXTURE_FUSED=0 to disable.
+    and K >= 1. Set ADAMIXTURE_FUSED=0 to disable.
 
     Args:
         G (Any): Genotype tensor.
@@ -1076,7 +1075,7 @@ def fused_enabled(G: Any, K: int) -> bool:
     Returns:
         bool: Whether the fused kernels apply.
     """
-    if not _FUSED_AVAILABLE or K > FUSED_MAX_K or K < 1:
+    if not _FUSED_AVAILABLE or K < 1:
         return False
     if os.environ.get("ADAMIXTURE_FUSED", "1") == "0":
         return False

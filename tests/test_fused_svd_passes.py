@@ -47,10 +47,12 @@ SHAPES = [(1001, 777), (130, 5003), (6143, 259), (60001, 301)]
 
 
 @pytest.mark.parametrize('M,N', SHAPES)
-@pytest.mark.parametrize('L', [20, 23, 32, 40, 64])
+@pytest.mark.parametrize('L', [20, 23, 32, 40, 64, 68, 74])
 @pytest.mark.parametrize('scaled', [False, True])
 @pytest.mark.parametrize('chunk', [0, 256])
 def test_svd_passes_match_reference(dev, M, N, L, scaled, chunk):
+    if L > 64 and M > 20000:
+        pytest.skip('covered by smaller shapes; keep test runtime modest')
     g, packed, f = make(M, N, seed=M + N + L)
     rng = np.random.default_rng(L)
     V = rng.standard_normal((N, L)).astype(np.float32)

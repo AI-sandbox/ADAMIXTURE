@@ -49,6 +49,30 @@ def reference_p(g, P, Q):
     return XtX, Xtz
 
 
+def reference_q(g, P, Q):
+    obs = g != 3
+    gf = np.where(obs, g, 0).astype(np.float64)
+    g2 = np.where(obs, 2.0 - g, 0.0)
+    h = np.maximum(P @ Q.T, 1e-10)
+    omh = np.maximum((1 - P) @ Q.T, 1e-10)
+    ca, cb = gf / h, g2 / omh
+    Xtz = ca.T @ P + cb.T @ (1.0 - P)
+    w1, w2 = ca / h, cb / omh
+    K = P.shape[1]
+    O = 1.0 - P
+    XtX = np.stack([(w1.T * P[:, k]) @ P + (w2.T * O[:, k]) @ O for k in range(K)], axis=1)
+    return XtX, Xtz
+
+
+def reference_loglik(g, P, Q):
+    obs = g != 3
+    gf = np.where(obs, g, 0).astype(np.float64)
+    g2 = np.where(obs, 2.0 - g, 0.0)
+    h = np.maximum(P @ Q.T, 1e-10)
+    omh = np.maximum((1 - P) @ Q.T, 1e-10)
+    return float(np.sum(gf * np.log(h) + g2 * np.log(omh)))
+
+
 def reference_ab(g, P, Q):
     obs = g != 3
     gf = np.where(obs, g, 0).astype(np.float64)
@@ -56,7 +80,8 @@ def reference_ab(g, P, Q):
     lo, hi = 1e-5, 1 - 1e-5
     h = np.clip(P @ Q.T, lo, hi)
     omh = np.clip((1 - P) @ Q.T, lo, hi)
-    return (gf / h) @ Q, (g2 / omh) @ Q
+    ca, cb = gf / h, g2 / omh
+    return ca @ Q, cb @ Q, ca.T @ P + cb.T @ (1.0 - P), obs.sum(axis=0).astype(np.float64)
 
 
 def rel_err(a, b):
@@ -69,9 +94,11 @@ SHAPES = [(1001, 777), (130, 5003), (6143, 259), (60001, 301)]
 
 
 @pytest.mark.parametrize('M,N', SHAPES)
-@pytest.mark.parametrize('K', [1, 2, 5, 8, 11, 16])
+@pytest.mark.parametrize('K', [1, 2, 5, 8, 11, 16, 17, 20, 35, 64])
 @pytest.mark.parametrize('chunk', [0, 256])
 def test_p_grad_hess_matches_reference(dev, M, N, K, chunk):
+    if K > 16 and M > 20000:
+        pytest.skip('covered by smaller shapes; keep test runtime modest')
     g, packed, P, Q = make(M, N, K, seed=M + N + K)
     XtX_ref, Xtz_ref = reference_p(g, P, Q.astype(np.float32).astype(np.float64))
     Gt = torch.from_numpy(packed)
@@ -84,15 +111,49 @@ def test_p_grad_hess_matches_reference(dev, M, N, K, chunk):
     assert rel_err(Xtz.cpu().numpy(), Xtz_ref) < 2e-5
 
 
+@pytest.mark.parametrize('M,N', [(1001, 777), (130, 5003), (6143, 259)])
+@pytest.mark.parametrize('K', [17, 20, 35, 64])
+@pytest.mark.parametrize('chunk', [0, 256])
+def test_q_grad_hess_generic_matches_reference(dev, M, N, K, chunk):
+    g, packed, P, Q = make(M, N, K, seed=2 * M + N + K)
+    XtX_ref, Xtz_ref = reference_q(g, P, Q.astype(np.float32).astype(np.float64))
+    Gt = torch.from_numpy(packed)
+    Gt = Gt.to(dev) if chunk == 0 else Gt
+    Pt, Qt = torch.tensor(P, device=dev), torch.tensor(Q, device=dev)
+    XtX = torch.full((N, K, K), 7.0, dtype=torch.float64, device=dev)
+    Xtz = torch.full((N, K), 7.0, dtype=torch.float64, device=dev)
+    fused_gpu.q_grad_hess(Gt, Pt, Qt, M, XtX, Xtz, chunk or M)
+    assert rel_err(XtX.cpu().numpy(), XtX_ref) < 2e-5
+    assert rel_err(Xtz.cpu().numpy(), Xtz_ref) < 2e-5
+
+
+@pytest.mark.parametrize('M,N', [(1001, 777), (130, 5003), (6143, 259)])
+@pytest.mark.parametrize('K', [17, 20, 35, 64])
+@pytest.mark.parametrize('chunk', [0, 256])
+def test_loglik_generic_matches_reference(dev, M, N, K, chunk):
+    g, packed, P, Q = make(M, N, K, seed=5 * M + N + K)
+    ll_ref = reference_loglik(g, P, Q)
+    Gt = torch.from_numpy(packed)
+    Gt = Gt.to(dev) if chunk == 0 else Gt
+    Pt, Qt = torch.tensor(P, device=dev), torch.tensor(Q, device=dev)
+    ll = fused_gpu.loglik(Gt, Pt, Qt, M, chunk or M)
+    assert abs(ll - ll_ref) / abs(ll_ref) < 1e-6
+
+
 @pytest.mark.parametrize('M,N', SHAPES)
-@pytest.mark.parametrize('K', [1, 3, 8, 16])
+@pytest.mark.parametrize('K', [1, 3, 8, 16, 17, 35, 64])
 def test_em_ab_matches_reference(dev, M, N, K):
+    if K > 16 and M > 20000:
+        pytest.skip('covered by smaller shapes; keep test runtime modest')
     g, packed, P, Q = make(M, N, K, seed=3 * M + N + K)
-    A_ref, B_ref = reference_ab(g, P, Q.astype(np.float32).astype(np.float64))
+    A_ref, B_ref, T_ref, cnt_ref = reference_ab(g, P, Q.astype(np.float32).astype(np.float64))
     Pt, Qt = torch.tensor(P, device=dev), torch.tensor(Q, device=dev)
     A = torch.full((M, K), 7.0, dtype=torch.float64, device=dev)
     B = torch.full((M, K), 7.0, dtype=torch.float64, device=dev)
     T = torch.empty((N, K), dtype=torch.float64, device=dev)
-    fused_gpu.em_stats(torch.from_numpy(packed).to(dev), Pt, Qt, M, A, B, T, M)
+    cnt = torch.empty((N,), dtype=torch.float64, device=dev)
+    fused_gpu.em_stats(torch.from_numpy(packed).to(dev), Pt, Qt, M, A, B, T, M, counts=cnt)
     assert rel_err(A.cpu().numpy(), A_ref) < 2e-5
     assert rel_err(B.cpu().numpy(), B_ref) < 2e-5
+    assert rel_err(T.cpu().numpy(), T_ref) < 2e-5
+    assert np.array_equal(cnt.cpu().numpy(), cnt_ref)

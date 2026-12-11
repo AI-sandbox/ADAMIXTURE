@@ -87,12 +87,12 @@ def loglik(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, M: int,
 _SVD_L_BUCKETS = (20, 24, 28, 32, 40, 48, 64)
 
 
-def svd_rank_bucket(L: int) -> int | None:
-    """Padded rank used by the fused SVD kernels (None if L is too large)."""
+def svd_rank_bucket(L: int) -> int:
+    """Padded rank (multiple of 4) used by the fused SVD kernels."""
     for b in _SVD_L_BUCKETS:
         if L <= b:
             return b
-    return None
+    return ((L + 3) // 4) * 4
 
 
 def _pad_cols(X: torch.Tensor, Lp: int) -> torch.Tensor:
