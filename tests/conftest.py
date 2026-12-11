@@ -40,7 +40,7 @@ def demo_bed_data() -> tuple[np.ndarray, int, int]:
 def svd_step(demo_bed_data: tuple[np.ndarray, int, int]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     G, N, M = demo_bed_data
     f = utils.calculate_frequencies_cpu(G, M, N, CHUNK_SIZE)
-    U, S, V = RSVD(G, N, M, f, K, SEED, POWER, TOL_SVD, CHUNK_SIZE)
+    U, S, V = RSVD(G, N, M, f, K, SEED, POWER, TOL_SVD)
     return f, U, S, V
 
 

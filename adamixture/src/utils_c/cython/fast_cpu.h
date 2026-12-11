@@ -86,6 +86,20 @@ static inline size_t adm_fl_ws_bytes(void)
     return 64;
 }
 
+static inline void* adm_align64(void* p)
+{
+    return (void*)(((uintptr_t)p + 63) & ~(uintptr_t)63);
+}
+
+/* Shared SVD input: Ot[k][i] = O[i][k] (float, row length Np, zero padded). */
+static void adm_fs_prepare(const float* O, size_t N, size_t Np, int kp,
+                           size_t i0, size_t i1, float* Ot)
+{
+    for (size_t i = i0; i < i1; i++)
+        for (int k = 0; k < kp; k++)
+            Ot[(size_t)k * Np + i] = (i < N) ? O[i * kp + k] : 0.0f;
+}
+
 #if ADM_FAST
 
 #include <immintrin.h>
@@ -95,11 +109,6 @@ static inline size_t adm_fl_ws_bytes(void)
 #else
 #define ADM_FI static inline __attribute__((always_inline))
 #endif
-
-static inline void* adm_align64(void* p)
-{
-    return (void*)(((uintptr_t)p + 63) & ~(uintptr_t)63);
-}
 
 /* Genotypes of 8 consecutive individuals (one byte each); lanes past `avail`
  * read as missing. */
@@ -810,15 +819,6 @@ static void adm_fe_tile(const uint8_t* G, size_t N, size_t Np, int K, const doub
 
 /* ------------------------------------------------------------ SVD passes */
 
-/* Shared SVD input: Ot[k][i] = O[i][k] (float, row length Np, zero padded). */
-static void adm_fs_prepare(const float* O, size_t N, size_t Np, int kp,
-                           size_t i0, size_t i1, float* Ot)
-{
-    for (size_t i = i0; i < i1; i++)
-        for (int k = 0; k < kp; k++)
-            Ot[(size_t)k * Np + i] = (i < N) ? O[i * kp + k] : 0.0f;
-}
-
 /* X[r][v] = (g - 2 f_j) w_j (0 when missing or past N) for SNPs j = j0 + r,
  * r < c, and individuals i0 + v, v < n (row stride ADM_FS_NI). w == NULL: 1. */
 ADM_FI void adm_fs_decode(const uint8_t* __restrict G, size_t N, size_t j0, int c,
@@ -909,14 +909,107 @@ static void adm_fe_prepare(const double* Q, size_t N, size_t Np, int K, size_t i
 static void adm_fe_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P, size_t j0,
                         int c, const float* Qt, double* A, double* B, double* T, void* ws)
 { (void)G; (void)N; (void)Np; (void)K; (void)P; (void)j0; (void)c; (void)Qt; (void)A; (void)B; (void)T; (void)ws; }
-static void adm_fs_prepare(const float* O, size_t N, size_t Np, int kp, size_t i0, size_t i1, float* Ot)
-{ (void)O; (void)N; (void)Np; (void)kp; (void)i0; (void)i1; (void)Ot; }
+/* Portable tiled SVD passes (used on non-AVX2 / ARM CPUs so SVD never
+ * materialises (chunk x N) float buffers on any architecture). */
+static void adm_fs_decode_scalar(const uint8_t* __restrict G, size_t N, size_t j0, int c,
+                                 size_t i0, int n, const float* __restrict f,
+                                 const float* __restrict w, float* __restrict X)
+{
+    const int n_valid = (i0 < N) ? (int)((N - i0) < (size_t)n ? (N - i0) : (size_t)n) : 0;
+    for (int r = 0; r < c; r++) {
+        const size_t j = j0 + (size_t)r;
+        const uint8_t* grow = G + (j >> 2) * N + i0;
+        const int sh = (int)((j & 3) << 1);
+        const float u = 2.0f * f[j];
+        const float s = w ? w[j] : 1.0f;
+        float* xr = X + (size_t)r * ADM_FS_NI;
+        for (int v = 0; v < n_valid; v++) {
+            const uint32_t g = (uint32_t)((grow[v] >> sh) & 3u);
+            xr[v] = (g == 3u) ? 0.0f : ((float)g - u) * s;
+        }
+        for (int v = n_valid; v < n; v++) xr[v] = 0.0f;
+    }
+}
+
 static void adm_fs_xo_tile(const uint8_t* G, size_t N, size_t Np, int kp, const float* f,
                            const float* w, size_t j0, int c, const float* Ot, float* out, void* ws)
-{ (void)G; (void)N; (void)Np; (void)kp; (void)f; (void)w; (void)j0; (void)c; (void)Ot; (void)out; (void)ws; }
+{
+    float* X = (float*)adm_align64(ws);
+    double* pd = (double*)adm_align64(X + (size_t)ADM_FS_TILE * ADM_FS_NI);
+    memset(pd, 0, (size_t)c * kp * sizeof(double));
+    for (size_t i0 = 0; i0 < Np; i0 += ADM_FS_NI) {
+        const int n = (int)((Np - i0) < ADM_FS_NI ? (Np - i0) : ADM_FS_NI);
+        adm_fs_decode_scalar(G, N, j0, c, i0, n, f, w, X);
+        for (int r = 0; r < c; r++) {
+            const float* xr = X + (size_t)r * ADM_FS_NI;
+            double* pr = pd + (size_t)r * kp;
+            for (int k = 0; k < kp; k++) {
+                const float* ok = Ot + (size_t)k * Np + i0;
+                float s = 0.0f;
+                for (int v = 0; v < n; v++) s += xr[v] * ok[v];
+                pr[k] += (double)s;
+            }
+        }
+    }
+    for (int r = 0; r < c; r++)
+        for (int k = 0; k < kp; k++)
+            out[(j0 + (size_t)r) * kp + k] = (float)pd[(size_t)r * kp + k];
+}
+
 static void adm_fs_xtp_block(const uint8_t* G, size_t N, size_t M, int kp, const float* f,
                              const float* w, const float* Pin, size_t i0, int nb, float* out, void* ws)
-{ (void)G; (void)N; (void)M; (void)kp; (void)f; (void)w; (void)Pin; (void)i0; (void)nb; (void)out; (void)ws; }
+{
+    float* X = (float*)adm_align64(ws);
+    double* T = (double*)adm_align64(X + (size_t)ADM_FS_TILE * ADM_FS_NI);
+    float acc0[ADM_FS_NI], acc1[ADM_FS_NI], acc2[ADM_FS_NI], acc3[ADM_FS_NI];
+    memset(T, 0, (size_t)kp * nb * sizeof(double));
+    for (size_t j0 = 0; j0 < M; j0 += ADM_FS_TILE) {
+        const int c = (int)((M - j0) < ADM_FS_TILE ? (M - j0) : ADM_FS_TILE);
+        adm_fs_decode_scalar(G, N, j0, c, i0, nb, f, w, X);
+        int k = 0;
+        for (; k + 4 <= kp; k += 4) {
+            memset(acc0, 0, (size_t)nb * sizeof(float));
+            memset(acc1, 0, (size_t)nb * sizeof(float));
+            memset(acc2, 0, (size_t)nb * sizeof(float));
+            memset(acc3, 0, (size_t)nb * sizeof(float));
+            for (int r = 0; r < c; r++) {
+                const float* pr = Pin + (j0 + (size_t)r) * kp + k;
+                const float p0 = pr[0], p1 = pr[1], p2 = pr[2], p3 = pr[3];
+                const float* xr = X + (size_t)r * ADM_FS_NI;
+                for (int v = 0; v < nb; v++) {
+                    const float xv = xr[v];
+                    acc0[v] += p0 * xv;
+                    acc1[v] += p1 * xv;
+                    acc2[v] += p2 * xv;
+                    acc3[v] += p3 * xv;
+                }
+            }
+            double* t0 = T + (size_t)(k + 0) * nb;
+            double* t1 = T + (size_t)(k + 1) * nb;
+            double* t2 = T + (size_t)(k + 2) * nb;
+            double* t3 = T + (size_t)(k + 3) * nb;
+            for (int v = 0; v < nb; v++) {
+                t0[v] += (double)acc0[v];
+                t1[v] += (double)acc1[v];
+                t2[v] += (double)acc2[v];
+                t3[v] += (double)acc3[v];
+            }
+        }
+        for (; k < kp; k++) {
+            memset(acc0, 0, (size_t)nb * sizeof(float));
+            for (int r = 0; r < c; r++) {
+                const float p0 = Pin[(j0 + (size_t)r) * kp + k];
+                const float* xr = X + (size_t)r * ADM_FS_NI;
+                for (int v = 0; v < nb; v++) acc0[v] += p0 * xr[v];
+            }
+            double* t0 = T + (size_t)k * nb;
+            for (int v = 0; v < nb; v++) t0[v] += (double)acc0[v];
+        }
+    }
+    for (int v = 0; v < nb && i0 + (size_t)v < N; v++)
+        for (int k = 0; k < kp; k++)
+            out[(i0 + (size_t)v) * kp + k] = (float)T[(size_t)k * nb + v];
+}
 
 #endif /* ADM_FAST */
 

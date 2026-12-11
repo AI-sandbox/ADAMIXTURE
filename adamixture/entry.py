@@ -63,7 +63,7 @@ def build_parser(show_adam: bool = False) -> configargparse.ArgumentParser:
     general.add_argument('-t', '--threads', required=False, default=1, type=int, help='Number of CPU threads (default: 1).')
     general.add_argument('-s', '--seed', required=False, type=int, default=42, help='Random seed (default: 42).')
     general.add_argument('--device', required=False, default='cpu', choices=['cpu', 'gpu', 'mps'], help='Device to use (default: cpu).')
-    general.add_argument('--algorithm', choices=['brqn', 'adamem'], default='brqn', help='Solver: brqn (SQP + ZAL quasi-Newton) or adamem (Adam-EM) (default: brqn).')
+    general.add_argument('--algorithm', choices=['brqn', 'sqpjump', 'adamem'], default='brqn', help='Solver: brqn (SQP + ZAL quasi-Newton, default), sqpjump (experimental; faster on GPUs), or adamem (Adam-EM).')
     general.add_argument('--n_inits', type=int, default=1, help='Number of independent initializations; the run with the best log-likelihood is kept (default: 1).')
     general.add_argument('--cv', nargs='?', const=5, default=0, type=int, help='Enable V-fold cross-validation on genotype entries; V is 5 if no value is given (default: disabled).')
     general.add_argument('--no_freqs', action='store_true', default=False, help='Do not save the P (allele frequencies) matrix.')
@@ -88,11 +88,11 @@ def build_parser(show_adam: bool = False) -> configargparse.ArgumentParser:
     init.add_argument('--als_starts', type=int, default=3, help='ALS starts on the same SVD; the one with the best log-likelihood is kept (default: 3).')
     init.add_argument('--power', type=int, default=5, help='Number of power iterations for SVD (default: 5).')
     init.add_argument('--tol_svd', type=float, default=1e-1, help='Convergence tolerance for SVD (default: 1e-1).')
-    init.add_argument('--chunk_size', type=int, default=8192, help='Number of SNPs per chunk in SVD (default: 8192).')
+    init.add_argument('--chunk_size', type=int, default=8192, help='Number of SNPs per chunk for I/O and GPU streaming (default: 8192).')
 
     plot = parser.add_argument_group('plotting')
-    plot.add_argument('--plot', nargs='*', help='Plot format and resolution: single plot for -k, combined sweep plot for multi-K (optional: [format] [dpi]) (default: png 300).')
-    plot.add_argument('--plot_single', nargs='*', help='[multi-K only] Individual plot for each K in the sweep (optional: [format] [dpi]) (default: png 300).')
+    plot.add_argument('--plot', nargs='*', help='Generate a plot after training: single plot for -k, combined sweep plot for multi-K (optional: [format] [dpi], default: png 300).')
+    plot.add_argument('--plot_single', nargs='*', help='[multi-K only] Generate an individual plot for each K in the sweep (optional: [format] [dpi], default: png 300).')
     plot.add_argument('--labels', type=str, help='Population labels file (level 1, one label per sample).')
     plot.add_argument('--labels2', type=str, help='Level-2 population grouping file (one label per sample).')
     plot.add_argument('--labels3', type=str, help='Level-3 population grouping file (one label per sample).')
@@ -140,17 +140,11 @@ def parse_args(argv: list[str]) -> configargparse.Namespace:
     if args.max_k is not None and args.max_k < 1:
         parser.error("Maximum K (max_k) must be at least 1.")
 
-    # Configure Plotting Arguments:
+    # Configure Plotting Arguments (opt-in via --plot / --plot_single):
     if has_single:
         if args.plot is None and args.plot_single is not None:
             args.plot = args.plot_single
         args.plot_single = None
-
-        if args.plot is None:
-            args.plot = []
-    else:
-        if args.plot is None and args.plot_single is None:
-            args.plot = []
 
     args.plot_format = 'png'
     args.plot_dpi = 300
@@ -384,7 +378,7 @@ def main() -> None:
         if not torch.backends.mps.is_available():
             log.error("    MPS requested via --device mps but MPS is not available.")
             sys.exit(1)
-        if args.algorithm == 'brqn':
+        if args.algorithm in ('brqn', 'sqpjump'):
             if args.k is not None and args.k > 32:
                 log.error(f"    Error: K={args.k} exceeds the current MPS BR-QN limit (MAX_K=32).")
                 sys.exit(1)

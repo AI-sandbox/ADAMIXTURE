@@ -124,7 +124,6 @@ def test_fused_em_steps_match_exact(modes, M, N, K) -> None:
         np.testing.assert_allclose(b, a, rtol=0, atol=1e-4)
 
 
-@fast_available
 @pytest.mark.parametrize("M,N,kp", [(1, 1, 3), (45, 23, 20), (130, 530, 7)])
 def test_fused_svd_passes_match_dense(M, N, kp) -> None:
     G, G_unp, _, _ = _problem(M, N, 2, 40 + M)

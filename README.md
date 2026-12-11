@@ -164,11 +164,9 @@ $ adamixture -k 8 --cv --data_path data.bed --save_dir out/ --name test
 
 ## Plotting
 
-By default, ADAMIXTURE automatically generates a `png` plot at `300` DPI without needing any additional flags. Following the method of [**Clumppling**](https://github.com/PopGenClustering/Clumppling), it automatically aligns clusters across runs and K values. → [Full documentation](docs/plotting.md)
+Plots are opt-in via `--plot` (default `png` at `300` DPI) or `--plot_single` for individual per-K plots in multi-K sweeps. Following the method of [**Clumppling**](https://github.com/PopGenClustering/Clumppling), ADAMIXTURE automatically aligns clusters across runs and K values. → [Full documentation](docs/plotting.md)
 
-Plots can include hierarchical population labels if you provide the arguments (`--labels`, `--labels2`, `--labels3`).
-
-If you want to customize the format and resolution (e.g., to generate a PDF), use `--plot` (or `--plot_single` for individual per-K plots in multi-K sweeps):
+Plots can include hierarchical population labels if you provide `--labels`, `--labels2`, and `--labels3`:
 
 - **Single K runs** (`-k`): Use `--plot`.
   ```console
@@ -220,7 +218,7 @@ Key arguments:
 
 | Argument &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
 |---|---|---|
-| `--algorithm` | `brqn` | Solver: SQP + ZAL quasi-Newton (`brqn`) or Adam-EM (`adamem`). |
+| `--algorithm` | `brqn` | Solver: SQP + ZAL quasi-Newton (`brqn`, default), SQP + adaptive slow-mode jumps (`sqpjump`, experimental; faster on GPUs), or Adam-EM (`adamem`). |
 | `--init` | `svd` | Initialization: SVD+ALS (`svd`) or random EM priming (`random`). |
 | `--tol` | `0.1` | BR-QN convergence tolerance on the log-likelihood change. Adam-EM uses `--tol_adam` (default `0.1`). |
 | `--max_iter` | `10000` | Maximum solver iterations (BR-QN or Adam-EM). |
@@ -238,27 +236,21 @@ Key arguments:
 
 ## Memory requirements
 
-For one default BR-QN fit, let **N** = individuals, **M** = SNPs, **K** = populations,
-and **C** = `min(--chunk_size, M)` (default chunk size: 8192). Rough working-memory
-estimates in **bytes** are:
+For one default BR-QN fit, let **N** = individuals, **M** = SNPs, and **K** = populations.
+Rough working-memory estimates in **bytes** are:
 
 | Device | Approximate memory |
 |---|---|
-| CPU RAM | `N*M/4 + max(4*C*N, 8*N*K² + 96*K*(M+N))` |
-| CUDA GPU VRAM | `8*(M+3*N)*K² + 160*K*(M+N) + 64*C*N` |
+| CPU RAM | `N*M/4 + 8*N*K² + 96*K*(M+N)` |
+| CUDA GPU VRAM | `8*(M+3*N)*K² + 160*K*(M+N)` *(+ `N*M/4` when GPU-resident)* |
 
-Divide by `2^30` for GiB and allow additional memory for runtime overhead, CV and
-multi-K results. For GPU runs, genotypes occupy `N*M/4` bytes in host RAM when
-streamed, or add this amount to VRAM when GPU-resident. Smaller chunks reduce
-temporary memory.
-Apple MPS uses shared memory and mostly FP32 work buffers, so the CUDA estimate
-does not directly apply.
+Divide by `2^30` for GiB and allow headroom for runtime overhead, CV, and multi-K runs. Apple MPS uses shared memory and mostly FP32 buffers, so the CUDA estimate does not directly apply.
 
-## Algorithm note
+## Solvers
 
-The ADAMIXTURE [paper](https://doi.org/10.1093/bioinformatics/btag236) introduced Adam-EM as an adaptive first-order optimizer for admixture inference. The package still includes this solver via `--algorithm adamem`.
-
-In the current implementation, the default is `--algorithm brqn`. Empirical benchmarking showed that block relaxation with ZAL quasi-Newton acceleration, when paired with our improved SVD+ALS initialization, reaches high-quality solutions in fewer iterations and better wall-clock time. For that reason, BR-QN is the default solver, while Adam-EM remains available for experimentation and reproducibility. Adam-EM tuning parameters are documented in [Troubleshooting and Tips](docs/troubleshooting.md).
+- **`brqn`** *(default)*: SQP block relaxation with ZAL quasi-Newton acceleration; fast and reliable across CPU and GPU.
+- **`sqpjump`** *(experimental)*: SQP block relaxation with adaptive slow-mode jumps; typically requires one log-likelihood evaluation per iteration and is faster than `brqn` on GPUs.
+- **`adamem`**: Adam-EM first-order optimizer from the original [paper](https://doi.org/10.1093/bioinformatics/btag236), kept for reproducibility (see [Troubleshooting and Tips](docs/troubleshooting.md) for tuning options).
 
 
 ## Troubleshooting and Tips
@@ -267,7 +259,6 @@ Common issues and platform notes:
 - **macOS**: Install `libomp` via Homebrew (`brew install libomp`) before compiling.
 - **Windows**: Pre-compiled wheels are provided on PyPI (`pip install adamixture`). If compiling from source (`pip install -e .`), install [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) with **Desktop development with C++**.
 - **CUDA**: Set `CUDA_HOME` or install `nvcc` via Conda (`conda install -c nvidia nvcc`).
-- **Adam-EM options**: only relevant with `--algorithm adamem`, so they are hidden from `--help`; list them with `adamixture --help-adam` (or `adamixture-supervised --help-adam`).
 
 → [Full documentation](docs/troubleshooting.md)
 

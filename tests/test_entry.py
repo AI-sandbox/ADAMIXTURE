@@ -40,3 +40,17 @@ def test_n_inits_and_als_starts_invalid_rejected() -> None:
         parse_args(["-k", "2", "--n_inits", "0", *MIN_ARGS])
     with pytest.raises(SystemExit):
         parse_args(["-k", "2", "--als_starts", "0", *MIN_ARGS])
+
+
+def test_plot_is_opt_in_by_default() -> None:
+    args = parse_args(["-k", "2", *MIN_ARGS])
+    assert args.plot is None and args.plot_single is None
+
+    args_range = parse_args(["--min_k", "2", "--max_k", "4", *MIN_ARGS])
+    assert args_range.plot is None and args_range.plot_single is None
+
+    args_plot = parse_args(["-k", "2", "--plot", *MIN_ARGS])
+    assert args_plot.plot == [] and args_plot.plot_format == "png" and args_plot.plot_dpi == 300
+
+    args_pdf = parse_args(["-k", "2", "--plot", "pdf", "150", *MIN_ARGS])
+    assert args_pdf.plot_format == "pdf" and args_pdf.plot_dpi == 150

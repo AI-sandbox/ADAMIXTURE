@@ -89,7 +89,7 @@ def build_parser(show_adam: bool = False) -> configargparse.ArgumentParser:
     optim.add_argument("--Q_hist", type=int, default=3, help=argparse.SUPPRESS)
 
     plot = parser.add_argument_group("plotting")
-    plot.add_argument("--plot", nargs="*", default=[], help="Generate a plot after training (optional: [format] [dpi]) (default: png 300).")
+    plot.add_argument("--plot", nargs="*", default=None, help="Generate a plot after training (optional: [format] [dpi]) (default: png 300).")
     plot.add_argument("--colors", type=str, help="Custom colors file (one per line).")
 
     adam = parser.add_argument_group("Adam-EM tuning (only with --algorithm adamem)") if show_adam else parser
@@ -295,7 +295,7 @@ def main() -> None:
         sys.exit(1)
 
     raw_labels = _parse_labels_file(sup_path)
-    y, pop_to_int = _labels_to_y(raw_labels)
+    y, _ = _labels_to_y(raw_labels)
 
     K = int(y.max())
     assert K >= 2, f"Number of populations K (derived from labels) must be at least 2, but got {K}."

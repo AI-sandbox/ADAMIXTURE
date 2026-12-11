@@ -795,7 +795,7 @@ def manage_gpu_memory(
         N (int): Number of individuals.
         K (int): Number of ancestral populations.
         chunk_size (int): Expected batch size for computations.
-        algorithm (str): Optimizer name ("adamem" or "brqn").
+        algorithm (str): Optimizer name ("adamem", "brqn", or "sqpjump").
         q_hist (int): ZAL-QN history depth used by "brqn".
         include_initialization (bool): Whether to include SVD/ALS initialization buffers.
 
@@ -854,6 +854,12 @@ def manage_gpu_memory(
             # SQP outputs and the float32 copies of Q read by the kernels.
             optimizer_total = (hessian_total + qn_history_total + parameter_total
                                + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32)
+        elif algorithm == 'sqpjump':
+            hessian_total = ((M + N) * K * K + (M + N) * K) * bytes_per_float64
+            # 5 flat iterates + 2 * depth (default 1) secant columns + SQP outputs + float32 Q copies
+            parameter_total = 7 * dim * bytes_per_float64
+            optimizer_total = (hessian_total + parameter_total
+                               + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32)
         else:
             raise ValueError(f"Unknown algorithm for GPU memory estimate: {algorithm}")
     elif algorithm == 'adamem':
@@ -867,7 +873,7 @@ def manage_gpu_memory(
             + (6 * chunk_rows * N * bytes_per_float64)
             + chunk_uint8
         )
-    elif algorithm == 'brqn':
+    elif algorithm in ('brqn', 'sqpjump'):
         # SQP + ZAL-QN peak memory (float64 on CUDA):
         # Hessian/gradient buffers, QN history, current/next/best parameter
         # vectors, and chunk temporaries from the P/Q SQP updates.
@@ -1053,7 +1059,6 @@ def _load_extension_cached(name: str, src: str, cuda_flags: list, cpp_flags: lis
 
 
 _FUSED_AVAILABLE = False
-FUSED_MAX_K = 16
 
 
 def fused_enabled(G: Any, K: int) -> bool:
@@ -1061,7 +1066,7 @@ def fused_enabled(G: Any, K: int) -> bool:
     Description:
     True when the fused packed-genotype CUDA kernels can be used: the extension
     loaded, G is a 2-bit packed uint8 tensor (on CUDA, or on CPU for streaming)
-    and K is within the templated range. Set ADAMIXTURE_FUSED=0 to disable.
+    and K >= 1. Set ADAMIXTURE_FUSED=0 to disable.
 
     Args:
         G (Any): Genotype tensor.
@@ -1070,7 +1075,7 @@ def fused_enabled(G: Any, K: int) -> bool:
     Returns:
         bool: Whether the fused kernels apply.
     """
-    if not _FUSED_AVAILABLE or K > FUSED_MAX_K or K < 1:
+    if not _FUSED_AVAILABLE or K < 1:
         return False
     if os.environ.get("ADAMIXTURE_FUSED", "1") == "0":
         return False

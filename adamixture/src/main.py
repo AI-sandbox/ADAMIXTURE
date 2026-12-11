@@ -63,8 +63,9 @@ def main(args: argparse.Namespace, t0: float) -> int:
                 G, N, M, K_max,
                 int(args.seed), int(args.power), float(args.tol_svd),
                 int(args.chunk_size), args.device,
-                original=(args.algorithm == 'brqn'), init_original=args.init,
+                original=(args.algorithm in ('brqn', 'sqpjump')), init_original=args.init,
                 q_hist=args.Q_hist,
+                solver=args.algorithm,
             )
 
             for K in k_values:
@@ -74,7 +75,7 @@ def main(args: argparse.Namespace, t0: float) -> int:
                 q_blocks[K] = q_block
 
                 P_init_last = Q_init_last = None
-                if K == k_values[-1] and not (args.algorithm == 'brqn' and args.init == 'random'):
+                if K == k_values[-1] and not (args.algorithm in ('brqn', 'sqpjump') and args.init == 'random'):
                     U_k = U[:, :K] if U is not None else None
                     S_k = S[:K] if S is not None else None
                     V_k = V[:, :K] if V is not None else None
@@ -96,7 +97,8 @@ def main(args: argparse.Namespace, t0: float) -> int:
                     float(args.lr_decay), float(args.min_lr), int(args.chunk_size),
                     int(args.patience), float(args.tol_adam),
                     device_obj, threads_per_block,
-                    original=(args.algorithm == 'brqn'), rtol=float(args.tol), Q_hist=args.Q_hist,
+                    original=(args.algorithm in ('brqn', 'sqpjump')), rtol=float(args.tol), Q_hist=args.Q_hist,
+                    solver=args.algorithm,
                     init_original=args.init,
                     em_init_steps=int(args.em_init_steps),
                     P_init=P_init_last, Q_init=Q_init_last,
@@ -141,9 +143,10 @@ def main(args: argparse.Namespace, t0: float) -> int:
                 G, N, M, K_max,
                 int(args.seed), int(args.power), float(args.tol_svd),
                 int(args.chunk_size), args.device,
-                original=(args.algorithm == 'brqn'), init_original=args.init,
+                original=(args.algorithm in ('brqn', 'sqpjump')), init_original=args.init,
                 q_hist=args.Q_hist,
                 compute_svd=False,
+                solver=args.algorithm,
             )
 
             for K in k_values:
@@ -162,7 +165,7 @@ def main(args: argparse.Namespace, t0: float) -> int:
                         int(args.power), float(args.tol_svd),
                         int(args.max_als), float(args.tol_als),
                         int(args.chunk_size), device_obj, threads_per_block,
-                        original=(args.algorithm == 'brqn'),
+                        original=(args.algorithm in ('brqn', 'sqpjump')),
                         init_original=args.init,
                         em_init_steps=int(args.em_init_steps),
                         beta_als=float(args.beta_als),
@@ -182,7 +185,8 @@ def main(args: argparse.Namespace, t0: float) -> int:
                     float(args.lr_decay), float(args.min_lr), int(args.chunk_size),
                     int(args.patience), float(args.tol_adam),
                     device_obj, threads_per_block,
-                    original=(args.algorithm == 'brqn'), rtol=float(args.tol), Q_hist=args.Q_hist,
+                    original=(args.algorithm in ('brqn', 'sqpjump')), rtol=float(args.tol), Q_hist=args.Q_hist,
+                    solver=args.algorithm,
                     init_original=args.init,
                     em_init_steps=int(args.em_init_steps),
                     P_init=best_P, Q_init=best_Q,

@@ -26,26 +26,15 @@ def test_available_cpu_memory_and_chunk_capping(monkeypatch) -> None:
     assert floor_capped == utils.MIN_CPU_CHUNK_SIZE
 
 
-def test_rsvd_caps_chunk_size_under_tight_ram(monkeypatch) -> None:
+def test_rsvd_runs_tiled_without_chunk_buffer() -> None:
     rng = np.random.default_rng(11)
     M, N, K = 64, 512, 3
     G = utils.ensure_packed(rng.integers(0, 4, size=(M, N), dtype=np.uint8), M)
     f = utils.calculate_frequencies_cpu(G, M, N, chunk_size=32)
 
-    # 0.05 MB -> 26 KB budget; (512 + 20) * 4 = 2128 B/row -> chunk=64 (~136 KB) caps to < 64
-    monkeypatch.setenv("ADAMIXTURE_MAX_CPU_MEM_MB", "0.05")
-    seen_chunks = []
-    orig_cap = utils.cap_cpu_chunk_size
-
-    def spy_cap(chunk_size, bytes_per_row, reserve_bytes=0, fraction=0.5):
-        res = orig_cap(chunk_size, bytes_per_row, reserve_bytes=reserve_bytes, fraction=fraction)
-        seen_chunks.append(res)
-        return res
-
-    monkeypatch.setattr(utils, "cap_cpu_chunk_size", spy_cap)
-    U, S, V = svd.RSVD(G, N, M, f, K, seed=42, power=1, tol=0.1, chunk=64)
-    assert seen_chunks and seen_chunks[0] < 64
+    U, S, V = svd.RSVD(G, N, M, f, K, seed=42, power=1, tol=0.1)
     assert U.shape == (M, K) and S.shape == (K,) and V.shape == (N, K)
+    assert np.all(np.isfinite(U)) and np.all(np.isfinite(S)) and np.all(np.isfinite(V))
 
 
 @pytest.mark.parametrize("suffix", ["bed", "bed.gz", "bed.zst"])

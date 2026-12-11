@@ -9,7 +9,7 @@ import numpy as np
 
 from ..model.als import ALS
 from ..model.br_qn import optimize_original
-from ..model.em_adam import emStep, optimize_parameters
+from ..model.em_adam import optimize_parameters
 from ..model.svd import RSVD
 from . import utils
 from .compat import Device, require_torch
@@ -20,7 +20,8 @@ log = logging.getLogger(__name__)
 
 def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
           tol_svd: float, chunk_size: int, device: str | Any, original: bool = False,
-          init_original: str = 'random', q_hist: int = 3, compute_svd: bool = True) -> tuple:
+          init_original: str = 'random', q_hist: int = 3, compute_svd: bool = True,
+          solver: str = 'brqn') -> tuple:
     """
     Description:
     One-time initialisation shared across all K values in a sweep:
@@ -65,6 +66,7 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
 
     if original and init_original == 'random':
         if device_obj.type != 'cpu':
+            algorithm = solver if solver in ('brqn', 'sqpjump') else 'brqn'
             G = utils.manage_gpu_memory(
                 G,
                 device_obj,
@@ -72,7 +74,7 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
                 N,
                 K_max,
                 chunk_size,
-                'brqn',
+                algorithm,
                 q_hist,
                 include_initialization=False,
             )
@@ -84,11 +86,11 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
         log.info("    Frequencies calculated...\n")
         if compute_svd:
             log.info("    Running SVD...\n")
-            U, S, V = RSVD(G, N, M, f, K_max, seed, power, tol_svd, chunk_size)
+            U, S, V = RSVD(G, N, M, f, K_max, seed, power, tol_svd)
         else:
             U, S, V = None, None, None
     else:
-        algorithm = 'brqn' if original else 'adamem'
+        algorithm = (solver if solver in ('brqn', 'sqpjump') else 'brqn') if original else 'adamem'
         G = utils.manage_gpu_memory(G, device_obj, M, N, K_max, chunk_size, algorithm, q_hist)
 
         f = utils.calculate_frequencies_gpu(G, M, chunk_size, device_obj, threads_per_block)
@@ -295,7 +297,7 @@ def initialize_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int,
 
     if device_obj.type == 'cpu':
         log.info("    Running SVD...\n")
-        U, S, V = RSVD(G, N, M, f, K, seed, power, tol_svd, chunk_size)
+        U, S, V = RSVD(G, N, M, f, K, seed, power, tol_svd)
     else:
         from ..model.svd_gpu import SVD_gpu
         dev_target = device_obj.torch_device if hasattr(device_obj, 'torch_device') else device_obj
@@ -318,7 +320,8 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
         Q_init: "np.ndarray | torch.Tensor | None" = None,
         q_block: int | None = None,
         beta_als: float = 0.8,
-        als_starts: int = 3) -> "tuple[np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor]":
+        als_starts: int = 3,
+        solver: str = "brqn") -> "tuple[np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor]":
     """
     Description:
     Trains ADAMIXTURE for a single K value, using pre-computed SVD results.
@@ -361,6 +364,8 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
             outer run and reused by CV folds. If None, derived from K.
         beta_als (float): Momentum extrapolation factor for ALS.
         als_starts (int): ALS starts on the shared SVD; the best one is kept.
+        solver (str): Accelerator for the original algorithm: "brqn" (ZAL quasi-Newton) or
+            "sqpjump" (adaptive slow-mode jumps).
 
     Returns:
         tuple: (P, Q) — numpy arrays on CPU, GPU tensors on CUDA/MPS.
@@ -391,7 +396,11 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
         del U, S, V
 
     if device_obj.type == 'cpu':
-        if original:
+        if original and solver == "sqpjump":
+            from ..model.sqp_jump import optimize_jump
+            log.info("    SQP + slow-mode jumps running on CPU...\n")
+            P, Q = optimize_jump(G, P, Q, max_iter, K, M, N, rtol, patience, q_block=q_block)
+        elif original:
             log.info("    SQP + ZAL QN running on CPU...\n")
             P, Q = optimize_original(G, P, Q, max_iter, K, M, N, rtol, Q_hist, patience,
                                      q_block=q_block)
@@ -401,7 +410,12 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
                                        check, K, M, N, lr_decay, min_lr, patience, tol_adam)
     else:
         dev_target = device_obj.torch_device if hasattr(device_obj, 'torch_device') else device_obj
-        if original:
+        if original and solver == "sqpjump":
+            from ..model.sqp_jump_gpu import optimize_jump_gpu
+            log.info(f"    SQP + slow-mode jumps running on GPU ({device_obj})...\n")
+            P, Q = optimize_jump_gpu(G, P, Q, max_iter, K, M, N, rtol, patience,
+                                     dev_target, chunk_size, threads_per_block)
+        elif original:
             from ..model.br_qn_gpu import optimize_original_gpu
             log.info(f"    SQP + ZAL QN running on GPU ({device_obj})...\n")
             P, Q = optimize_original_gpu(G, P, Q, max_iter, K, M, N, rtol, Q_hist,

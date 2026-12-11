@@ -60,7 +60,7 @@ def test_em_svd_projection_and_supervised_initialization():
     M,K=P.shape;N=Q.shape[0]
     fa=utils.calculate_frequencies_cpu(G,M,N,7);fb=utils.calculate_frequencies_cpu(packed,M,N,7)
     np.testing.assert_array_equal(fa,fb)
-    for a,b in zip(RSVD(G,N,M,fa,2,42,2,.1,7),RSVD(packed,N,M,fb,2,42,2,.1,7)):
+    for a,b in zip(RSVD(G,N,M,fa,2,42,2,.1),RSVD(packed,N,M,fb,2,42,2,.1)):
         np.testing.assert_allclose(a,b,rtol=1e-6,atol=1e-6)
     for a,b in zip(initialize_em_cpu(G,42,M,N,K,2),initialize_em_cpu(packed,42,M,N,K,2)):
         np.testing.assert_allclose(a,b,rtol=1e-11,atol=1e-11)

@@ -30,7 +30,7 @@ All three label files must have the same number of lines as there are samples. L
 When training across a sweep of $K$ values using `--min_k` and `--max_k`, you can choose between two plotting modes:
 
 - **Combined single plot (`--plot`)**:
-  Generates a **single combined multi-panel plot** containing all $K$ subplots stacked vertically (similar to `adamixture-plot`), fully aligned for easy visualization of ancestry shifts. The resulting file will be named `name.minK_maxK.png`. This is the default behavior.
+  Generates a **single combined multi-panel plot** containing all $K$ subplots stacked vertically (similar to `adamixture-plot`), fully aligned for easy visualization of ancestry shifts. The resulting file will be named `name.minK_maxK.png`.
   ```console
   $ adamixture --min_k 5 --max_k 8 --data_path data.bed --save_dir out/ --name test --plot png 300
   ```
