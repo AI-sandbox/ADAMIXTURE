@@ -244,13 +244,16 @@ estimates in **bytes** are:
 
 | Device | Approximate memory |
 |---|---|
-| CPU RAM | `N*M/4 + max(4*C*N, 8*N*K² + 96*K*(M+N))` |
-| CUDA GPU VRAM | `8*(M+3*N)*K² + 160*K*(M+N) + 64*C*N` |
+| CPU RAM (x86\_64 AVX2) | `N*M/4 + 8*N*K² + 96*K*(M+N)` |
+| CPU RAM (non-AVX2 / ARM) | `N*M/4 + max(4*C*N, 8*N*K² + 96*K*(M+N))` |
+| CUDA GPU VRAM (`K <= 16`) | `8*(M+3*N)*K² + 160*K*(M+N)` *(+ `N*M/4` when GPU-resident)* |
+| CUDA GPU VRAM (`K > 16`) | `8*(M+3*N)*K² + 160*K*(M+N) + 64*C*N` |
 
 Divide by `2^30` for GiB and allow additional memory for runtime overhead, CV and
-multi-K results. For GPU runs, genotypes occupy `N*M/4` bytes in host RAM when
-streamed, or add this amount to VRAM when GPU-resident. Smaller chunks reduce
-temporary memory.
+multi-K results. With fused packed-genotype kernels (default on x86\_64 AVX2 and on
+CUDA for `K <= 16`), genotypes are never unpacked into float chunks—eliminating the
+previous `64*C*N` GPU and `4*C*N` CPU SVD buffers. For GPU runs, packed genotypes
+occupy `N*M/4` bytes in VRAM when GPU-resident (or in host RAM when streamed).
 Apple MPS uses shared memory and mostly FP32 work buffers, so the CUDA estimate
 does not directly apply.
 
@@ -260,7 +263,7 @@ The ADAMIXTURE [paper](https://doi.org/10.1093/bioinformatics/btag236) introduce
 
 In the current implementation, the default is `--algorithm brqn`. Empirical benchmarking showed that block relaxation with ZAL quasi-Newton acceleration, when paired with our improved SVD+ALS initialization, reaches high-quality solutions in fewer iterations and better wall-clock time. For that reason, BR-QN is the default solver, while Adam-EM remains available for experimentation and reproducibility. Adam-EM tuning parameters are documented in [Troubleshooting and Tips](docs/troubleshooting.md).
 
-`--algorithm sqpjump` runs the same SQP block sweeps as BR-QN but replaces the quasi-Newton step with an adaptive jump along the slow mode of the iteration. It estimates the per-sweep contraction rate rho from two successive increments and skips the remaining geometric tail rho / (1 - rho). The step multiplier adapts across iterations, Adam-style: it grows after gains and halves after misses. Most iterations need one log-likelihood evaluation instead of BR-QN's two to five. On the simulated GPU benchmark sets with 3 <= K <= 5 it ends within 0.06 log-likelihood units of BR-QN's final value or above it. It uses 6-36% less solver time there, and 33% less on the largest input (20k x 200k). At K = 2 and with over-specified K (K = 8 on K = 5 data) it is no faster. On CPU it is about even with BR-QN; see [bench/RESULTS.md](bench/RESULTS.md).
+`--algorithm sqpjump` runs the same SQP block sweeps as BR-QN but replaces the quasi-Newton step with an adaptive jump along the slow mode of the iteration. It estimates the per-sweep contraction rate rho from two successive increments and skips the remaining geometric tail rho / (1 - rho). The step multiplier adapts across iterations, Adam-style: it grows after gains and halves after misses. Most iterations need one log-likelihood evaluation instead of BR-QN's two to five. On GPU it is faster than BR-QN on large inputs (`3 <= K <= 16`) and reaches comparable or slightly higher log-likelihoods; at `K = 2`, over-specified `K`, or on CPU it is roughly even with BR-QN.
 
 
 ## Troubleshooting and Tips
