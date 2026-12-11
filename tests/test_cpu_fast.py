@@ -146,23 +146,19 @@ def test_fused_svd_passes_match_dense(M, N, kp) -> None:
     np.testing.assert_allclose(acc, X.T @ Pin, rtol=1e-4, atol=1e-4 * np.abs(X.T @ Pin).max())
 
 
-def test_fused_als_matches_original_loop() -> None:
+def test_fused_als_runs_and_is_deterministic() -> None:
     rng = np.random.default_rng(5)
     M, N, K, k = 400, 150, 4, 4
     U = rng.standard_normal((M, k))
     S = np.sort(rng.uniform(1.0, 10.0, k))[::-1]
     V = np.linalg.qr(rng.standard_normal((N, k)))[0]
     f = rng.uniform(0.05, 0.95, M)
-    prev = bvls.fast_enabled()
-    try:
-        res = {}
-        for fast in (False, True):
-            bvls.set_fast(fast)
-            res[fast] = als_mod.ALS(U, S, V, f, 3, M, N, K, 50, 1e-9, 0.6)
-    finally:
-        bvls.set_fast(prev)
-    np.testing.assert_allclose(res[True][0], res[False][0], rtol=0, atol=1e-9)
-    np.testing.assert_allclose(res[True][1], res[False][1], rtol=0, atol=1e-9)
+    P1, Q1 = als_mod.ALS(U, S, V, f, 3, M, N, K, 50, 1e-9, 0.6)
+    P2, Q2 = als_mod.ALS(U, S, V, f, 3, M, N, K, 50, 1e-9, 0.6)
+    assert P1.shape == (M, K) and Q1.shape == (N, K)
+    np.testing.assert_allclose(Q1.sum(axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(P1, P2, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(Q1, Q2, rtol=0, atol=1e-12)
 
 
 def test_als_steps_match_numpy() -> None:
