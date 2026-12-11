@@ -96,8 +96,8 @@ def test_qn_cannot_discard_improving_sqp_steps(monkeypatch):
     assert tools.loglikelihood(G, p, q) > initial_ll + 1.
 
 
-@pytest.mark.parametrize('accept_at', [2, None])
-def test_qn_backtracks_up_to_four_candidates(monkeypatch, accept_at):
+@pytest.mark.parametrize('accept_at', [1, 2, 3, None])
+def test_qn_preprojection_damping(monkeypatch, accept_at):
     import adamixture.model.br_qn as brqn
     rng = np.random.default_rng(31)
     M, N, K = 31, 8, 2
@@ -109,17 +109,11 @@ def test_qn_backtracks_up_to_four_candidates(monkeypatch, accept_at):
     def score(g_ptr, m, n, p, q):
         evaluated.append(np.concatenate((p.ravel(), q.ravel())).copy())
         if len(evaluated) == 1:
-            return 10.
-        return 11. if len(evaluated) - 1 == accept_at else 9.
+            return 10.0  # ll_base = ll(x_next2)
+        return 11.0 if len(evaluated) - 1 == accept_at else 9.0
 
-    def candidate(output, x_next, x, *args):
-        output[:] = x
-
-    monkeypatch.setattr(brqn, 'qn_extrapolate_ZAL', candidate)
     monkeypatch.setattr(tools, 'loglikelihood_packed', score)
-    p, q = brqn.optimize_original(G, P, Q, 1, K, M, N, 0., 3, 2, verbose=False)
-    assert len(evaluated) == 1 + (accept_at or 4)
-    for prev, current in zip(evaluated[1:], evaluated[2:]):
-        np.testing.assert_allclose(current, (prev + evaluated[0]) * .5, atol=1e-12, rtol=0)
+    p, q = brqn.optimize_original(G, P.copy(), Q.copy(), 1, K, M, N, 0.1, 3, 2, verbose=False)
+    assert len(evaluated) == 1 + (accept_at or 3)
     expected = evaluated[-1] if accept_at else evaluated[0]
     np.testing.assert_allclose(np.concatenate((p.ravel(), q.ravel())), expected, atol=1e-12, rtol=0)

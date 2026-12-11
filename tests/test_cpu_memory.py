@@ -176,7 +176,7 @@ def test_brqn_preserves_q_hist_and_reports_clean_oom(monkeypatch) -> None:
     dim = (M + N) * K
 
     def fail_first_uv(shape, dtype=float, *a, **kw):
-        if shape == dim * 3 and dtype == np.float64:
+        if shape == dim * 3 and dtype == np.float32:
             raise MemoryError("simulated ZAL U/V OOM")
         return real_zeros(shape, dtype=dtype, *a, **kw)
 

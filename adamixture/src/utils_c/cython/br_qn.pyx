@@ -1,15 +1,15 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, initializedcheck=False, cdivision=True
 from cython.parallel import parallel, prange
 cimport openmp
-from libc.math cimport fabs, log
+from libc.math cimport fabs, isfinite, log
 from libc.stdint cimport int32_t, int64_t, uint8_t
 from libc.stdlib cimport calloc, free, malloc
 
-# ZAL Quasi-Newton: update U and V history matrices
-cpdef void update_UV_ZAL(double[::1] U_flat, double[::1] V_flat, const double[::1] x, const double[::1] x_next,
+# ZAL Quasi-Newton: update float32 U and V history matrices
+cpdef void update_UV_ZAL(float[::1] U_flat, float[::1] V_flat, const double[::1] x, const double[::1] x_next,
                          const double[::1] x_next2, const int iteration, const int Q_hist, const Py_ssize_t dim) noexcept nogil:
     """
-    Updates U and V history matrices in parallel.
+    Updates float32 U and V history matrices in parallel.
     """
     cdef:
         Py_ssize_t col = (iteration - 1) % Q_hist
@@ -17,108 +17,144 @@ cpdef void update_UV_ZAL(double[::1] U_flat, double[::1] V_flat, const double[::
         Py_ssize_t i
 
     for i in prange(dim, schedule='static'):
-        U_flat[offset + i] = x_next[i] - x[i]
-        V_flat[offset + i] = x_next2[i] - x_next[i]
+        U_flat[offset + i] = <float>(x_next[i] - x[i])
+        V_flat[offset + i] = <float>(x_next2[i] - x_next[i])
 
-# ZAL Quasi-Newton: compute the QN extrapolated point
-cpdef void qn_extrapolate_ZAL(double[::1] x_qn, const double[::1] x_next, const double[::1] x, 
-                              const double[::1] U_flat, const double[::1] V_flat, const int n_cols,
-                              const Py_ssize_t dim, double[::1] UtUmV_workspace, double[::1] coeff_workspace):
+
+cpdef void qn_apply_ZAL(double[::1] x_qn, const double[::1] x_next, const double[::1] x_next2,
+                        const float[::1] V_flat, const int n_cols, const Py_ssize_t dim,
+                        const double[::1] coeff_workspace, const double scale) noexcept nogil:
     """
-    Computes the ZAL quasi-Newton extrapolation using pre-allocated workspaces
-    to avoid malloc/free and parallelizing vector operations.
+    Applies a pre-projection damped ZAL step toward x_next2 in parallel:
+        x_qn = (1 - scale) * x_next2 + scale * (x_next - V @ coeff).
     """
     cdef:
         int q = n_cols
+        Py_ssize_t k
+        int i
+        double val_qn
+        double om_scale = 1.0 - scale
+
+    for k in prange(dim, schedule='static'):
+        val_qn = x_next[k]
+        for i in range(q):
+            val_qn = val_qn - (<double>V_flat[i * dim + k]) * coeff_workspace[i]
+        x_qn[k] = om_scale * x_next2[k] + scale * val_qn
+
+
+# ZAL Quasi-Newton: solve linear system and compute full-step extrapolated point
+cpdef bint qn_extrapolate_ZAL(double[::1] x_qn, const double[::1] x_next, const double[::1] x,
+                              const float[::1] U_flat, const float[::1] V_flat, const int n_cols,
+                              const Py_ssize_t dim, double[::1] UtUmV_workspace, double[::1] coeff_workspace):
+    """
+    Solves U^T (U - V) c = U^T (x - x_next) with deterministic per-thread reduction,
+    relative Tikhonov ridge, and singularity/coefficient guards, then writes
+    x_qn = x_next - V @ c. Returns True on a well-conditioned step, False otherwise.
+    """
+    cdef:
+        int q = n_cols
+        int stride = q + 1
+        int mat_size = q * stride
+        int n_threads = openmp.omp_get_max_threads()
+        int tid, t
         int alloc_err = 0
-        int* err_ptr = &alloc_err
-        bint ok
-        size_t i, j, k, inner_i, inner_j, idx
-        double val_final
-        int max_row
-        double max_val, temp, pivot
-        openmp.omp_lock_t zal_lock
+        Py_ssize_t k, start, end, chunk
+        int i, j, inner_i, inner_j, idx, max_row
+        double max_val, temp, pivot, trace, ridge, max_coeff
+        double* thread_mats
         double* local_mat
-        double* diff_UV
-        double diff_x
-        double u_ik
+        double diff_UV[64]
+        double diff_x, u_ik
 
-    # 1. Build the linear system U^T @ (U - V) and U^T @ (x - x_next)
-    for idx in range(q * (q + 1)):
-        UtUmV_workspace[idx] = 0.0
+    if n_threads < 1:
+        n_threads = 1
+    if q <= 0 or q > 64:
+        return False
 
-    openmp.omp_init_lock(&zal_lock)
-
-    with nogil, parallel():
-        local_mat = <double*>calloc(<size_t>q * (q + 1), sizeof(double))
-        diff_UV = <double*>malloc(<size_t>q * sizeof(double))
-        ok = (local_mat != NULL and diff_UV != NULL)
-        if not ok:
-            err_ptr[0] = 1
-
-        for k in prange(dim, schedule='static'):
-            if ok:
-                diff_x = x[k] - x_next[k]
-                for inner_j in range(q):
-                    diff_UV[inner_j] = U_flat[inner_j * dim + k] - V_flat[inner_j * dim + k]
-
-                for inner_i in range(q):
-                    u_ik = U_flat[inner_i * dim + k]
-                    for inner_j in range(q):
-                        local_mat[inner_i * (q + 1) + inner_j] += u_ik * diff_UV[inner_j]
-                    local_mat[inner_i * (q + 1) + q] += u_ik * diff_x
-
-        if ok:
-            openmp.omp_set_lock(&zal_lock)
-            for idx in range(q * (q + 1)):
-                UtUmV_workspace[idx] += local_mat[idx]
-            openmp.omp_unset_lock(&zal_lock)
-
-        free(diff_UV)
-        free(local_mat)
-
-    openmp.omp_destroy_lock(&zal_lock)
-    if alloc_err:
+    thread_mats = <double*>calloc(<size_t>n_threads * <size_t>mat_size, sizeof(double))
+    if thread_mats == NULL:
         raise MemoryError("Out of memory allocating ZAL extrapolation thread workspace")
 
-    # 2. Solve UtUmV_workspace @ coeff_workspace = rhs via Gaussian Elimination
-    # (This happens in the q x q space which is tiny, so it is sequential)
+    # 1. Build U^T (U - V) and U^T (x - x_next) deterministically per thread
+    chunk = (dim + n_threads - 1) // n_threads
+    with nogil, parallel():
+        tid = openmp.omp_get_thread_num()
+        start = <Py_ssize_t>tid * chunk
+        end = start + chunk
+        if end > dim:
+            end = dim
+        local_mat = thread_mats + <size_t>tid * <size_t>mat_size
+        for k in range(start, end):
+            diff_x = x[k] - x_next[k]
+            for inner_j in range(q):
+                diff_UV[inner_j] = <double>U_flat[inner_j * dim + k] - <double>V_flat[inner_j * dim + k]
+            for inner_i in range(q):
+                u_ik = <double>U_flat[inner_i * dim + k]
+                for inner_j in range(q):
+                    local_mat[inner_i * stride + inner_j] += u_ik * diff_UV[inner_j]
+                local_mat[inner_i * stride + q] += u_ik * diff_x
+
+    for idx in range(mat_size):
+        temp = 0.0
+        for t in range(n_threads):
+            temp += thread_mats[<size_t>t * <size_t>mat_size + idx]
+        UtUmV_workspace[idx] = temp
+    free(thread_mats)
+
+    # Relative diagonal ridge to stabilize near-collinear secant pairs
+    trace = 0.0
     for i in range(q):
-        # Partial pivoting
+        trace += fabs(UtUmV_workspace[i * stride + i])
+    ridge = 1e-12 * (trace / q)
+    if ridge < 1e-300:
+        ridge = 1e-300
+    for i in range(q):
+        UtUmV_workspace[i * stride + i] += ridge
+
+    # 2. Solve UtUmV_workspace @ coeff_workspace = rhs via Gaussian elimination
+    for i in range(q):
         max_row = i
-        max_val = fabs(UtUmV_workspace[i * (q + 1) + i])
-        for k in range(i + 1, q):
-            temp = fabs(UtUmV_workspace[k * (q + 1) + i])
+        max_val = fabs(UtUmV_workspace[i * stride + i])
+        for j in range(i + 1, q):
+            temp = fabs(UtUmV_workspace[j * stride + i])
             if temp > max_val:
                 max_val = temp
-                max_row = k
+                max_row = j
+
+        if max_val <= 1e-15 or not isfinite(max_val):
+            return False
 
         if max_row != i:
-            for j in range(q + 1):
-                temp = UtUmV_workspace[i * (q + 1) + j]
-                UtUmV_workspace[i * (q + 1) + j] = UtUmV_workspace[max_row * (q + 1) + j]
-                UtUmV_workspace[max_row * (q + 1) + j] = temp
+            for j in range(stride):
+                temp = UtUmV_workspace[i * stride + j]
+                UtUmV_workspace[i * stride + j] = UtUmV_workspace[max_row * stride + j]
+                UtUmV_workspace[max_row * stride + j] = temp
 
-        pivot = UtUmV_workspace[i * (q + 1) + i]
-        for j in range(i, q + 1):
-            UtUmV_workspace[i * (q + 1) + j] /= pivot
+        pivot = UtUmV_workspace[i * stride + i]
+        for j in range(i, stride):
+            UtUmV_workspace[i * stride + j] /= pivot
 
-        for k in range(q):
-            if k != i:
-                temp = UtUmV_workspace[k * (q + 1) + i]
-                for j in range(i, q + 1):
-                    UtUmV_workspace[k * (q + 1) + j] -= temp * UtUmV_workspace[i * (q + 1) + j]
+        for j in range(q):
+            if j != i:
+                temp = UtUmV_workspace[j * stride + i]
+                for inner_j in range(i, stride):
+                    UtUmV_workspace[j * stride + inner_j] -= temp * UtUmV_workspace[i * stride + inner_j]
 
-    # Extract coefficients
+    # Extract and validate coefficients
+    max_coeff = 0.0
     for i in range(q):
-        coeff_workspace[i] = UtUmV_workspace[i * (q + 1) + q]
+        temp = UtUmV_workspace[i * stride + q]
+        if not isfinite(temp):
+            return False
+        coeff_workspace[i] = temp
+        if fabs(temp) > max_coeff:
+            max_coeff = fabs(temp)
+    if max_coeff > 100.0:
+        return False
 
-    # 3. Compute x_qn = x_next - V @ coeff (Fully parallelized)
-    for k in prange(dim, nogil=True, schedule='static'):
-        val_final = x_next[k]
-        for i in range(q):
-            val_final = val_final - V_flat[i * dim + k] * coeff_workspace[i]
-        x_qn[k] = val_final
+    # 3. Compute x_qn = x_next - V @ coeff
+    qn_apply_ZAL(x_qn, x_next, x_next, V_flat, q, dim, coeff_workspace, 1.0)
+    return True
 
 # Computing the sum of squared binomial deviance residuals
 cpdef double deviance_squared_sum(uint8_t[::1] geno_values, int64_t[:] flat_entries, double[:,::1] P, 

@@ -607,15 +607,16 @@ def optimize_supervised_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, y:
         update_UV_ZAL(U, V, x_buf, x_next_buf, x_next2_buf, it, Q_hist, dim)
 
         n_cols = min(it, Q_hist)
-        qn_extrapolate_ZAL(x_qn, x_next_buf, x_buf, U, V, n_cols, dim, UtUmV_workspace, coeff_workspace)
+        ok_qn = qn_extrapolate_ZAL(x_qn, x_next_buf, x_buf, U, V, n_cols, dim, UtUmV_workspace, coeff_workspace)
 
-        sqp.project_p_box(P_qn, M, K)
-        sqp.project_q_simplex(Q_qn, N, K)
-        _snap_q_cpu(Q_qn, y, K)
-
-        # --- Conditional QN Acceptance (Pointer swapping, 0 memcpy) ---
-        ll_qn = tools.loglikelihood_packed(G.ctypes.data, M, N, P_qn, Q_qn)
-        accept_qn = ll_qn > ll_prev_iter
+        if ok_qn:
+            sqp.project_p_box(P_qn, M, K)
+            sqp.project_q_simplex(Q_qn, N, K)
+            _snap_q_cpu(Q_qn, y, K)
+            ll_qn = tools.loglikelihood_packed(G.ctypes.data, M, N, P_qn, Q_qn)
+            accept_qn = ll_qn > ll_prev_iter
+        else:
+            accept_qn = False
         ll_new = ll_qn if accept_qn else tools.loglikelihood_packed(G.ctypes.data, M, N, P_next2, Q_next2)
 
         best_before = ll_best
