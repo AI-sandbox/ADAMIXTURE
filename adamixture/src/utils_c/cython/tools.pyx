@@ -48,7 +48,6 @@ cdef extern from "fast_cpu.h" nogil:
 
 _FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
 cdef bint _use_fast = (adm_fast_available() != 0) and _FAST_ENV
-cdef bint _use_svd_fast = _FAST_ENV
 
 
 cpdef bint fast_available():
@@ -60,16 +59,10 @@ cpdef bint fast_enabled():
     return _use_fast
 
 
-cpdef bint svd_fast_enabled():
-    """True when tiled packed-genotype SVD passes are enabled (available on all CPUs)."""
-    return _use_svd_fast
-
-
 cpdef void set_fast(bint enabled):
     """Selects the fused kernels (default when available) or the original ones."""
-    global _use_fast, _use_svd_fast
+    global _use_fast
     _use_fast = enabled and adm_fast_available() != 0
-    _use_svd_fast = enabled
 
 
 def log_array(double[::1] x):
