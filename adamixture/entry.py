@@ -88,11 +88,11 @@ def build_parser(show_adam: bool = False) -> configargparse.ArgumentParser:
     init.add_argument('--als_starts', type=int, default=3, help='ALS starts on the same SVD; the one with the best log-likelihood is kept (default: 3).')
     init.add_argument('--power', type=int, default=5, help='Number of power iterations for SVD (default: 5).')
     init.add_argument('--tol_svd', type=float, default=1e-1, help='Convergence tolerance for SVD (default: 1e-1).')
-    init.add_argument('--chunk_size', type=int, default=8192, help='Number of SNPs per chunk in SVD (default: 8192).')
+    init.add_argument('--chunk_size', type=int, default=8192, help='Number of SNPs per chunk for I/O and GPU streaming (default: 8192).')
 
     plot = parser.add_argument_group('plotting')
-    plot.add_argument('--plot', nargs='*', help='Plot format and resolution: single plot for -k, combined sweep plot for multi-K (optional: [format] [dpi]) (default: png 300).')
-    plot.add_argument('--plot_single', nargs='*', help='[multi-K only] Individual plot for each K in the sweep (optional: [format] [dpi]) (default: png 300).')
+    plot.add_argument('--plot', nargs='*', help='Generate a plot after training: single plot for -k, combined sweep plot for multi-K (optional: [format] [dpi], default: png 300).')
+    plot.add_argument('--plot_single', nargs='*', help='[multi-K only] Generate an individual plot for each K in the sweep (optional: [format] [dpi], default: png 300).')
     plot.add_argument('--labels', type=str, help='Population labels file (level 1, one label per sample).')
     plot.add_argument('--labels2', type=str, help='Level-2 population grouping file (one label per sample).')
     plot.add_argument('--labels3', type=str, help='Level-3 population grouping file (one label per sample).')
@@ -140,17 +140,11 @@ def parse_args(argv: list[str]) -> configargparse.Namespace:
     if args.max_k is not None and args.max_k < 1:
         parser.error("Maximum K (max_k) must be at least 1.")
 
-    # Configure Plotting Arguments:
+    # Configure Plotting Arguments (opt-in via --plot / --plot_single):
     if has_single:
         if args.plot is None and args.plot_single is not None:
             args.plot = args.plot_single
         args.plot_single = None
-
-        if args.plot is None:
-            args.plot = []
-    else:
-        if args.plot is None and args.plot_single is None:
-            args.plot = []
 
     args.plot_format = 'png'
     args.plot_dpi = 300

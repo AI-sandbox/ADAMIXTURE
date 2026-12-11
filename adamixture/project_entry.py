@@ -75,7 +75,7 @@ def parse_args(argv: list[str]) -> configargparse.Namespace:
     parser.add_argument("--specific_chrom", nargs="+", help="List of specific chromosomes to analyze when --chrom_mode=autosomes (overrides --autosomes).")
 
     # ── Plotting ──────────────────────────────────────────────────────────────
-    parser.add_argument("--plot",    nargs="*",  default=[], help="Generate a plot after projection. Optional: [format] [dpi].")
+    parser.add_argument("--plot",    nargs="*",  default=None, help="Generate a plot after projection. Optional: [format] [dpi].")
     parser.add_argument("--labels",  type=str,   help="Population labels file (one per sample).")
     parser.add_argument("--labels2", type=str,   help="Level-2 grouping labels file (one per sample).")
     parser.add_argument("--labels3", type=str,   help="Level-3 grouping labels file (one per sample).")

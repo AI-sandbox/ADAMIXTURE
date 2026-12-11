@@ -164,11 +164,9 @@ $ adamixture -k 8 --cv --data_path data.bed --save_dir out/ --name test
 
 ## Plotting
 
-By default, ADAMIXTURE automatically generates a `png` plot at `300` DPI without needing any additional flags. Following the method of [**Clumppling**](https://github.com/PopGenClustering/Clumppling), it automatically aligns clusters across runs and K values. → [Full documentation](docs/plotting.md)
+Plots are opt-in via `--plot` (default `png` at `300` DPI) or `--plot_single` for individual per-K plots in multi-K sweeps. Following the method of [**Clumppling**](https://github.com/PopGenClustering/Clumppling), ADAMIXTURE automatically aligns clusters across runs and K values. → [Full documentation](docs/plotting.md)
 
-Plots can include hierarchical population labels if you provide the arguments (`--labels`, `--labels2`, `--labels3`).
-
-If you want to customize the format and resolution (e.g., to generate a PDF), use `--plot` (or `--plot_single` for individual per-K plots in multi-K sweeps):
+Plots can include hierarchical population labels if you provide `--labels`, `--labels2`, and `--labels3`:
 
 - **Single K runs** (`-k`): Use `--plot`.
   ```console
