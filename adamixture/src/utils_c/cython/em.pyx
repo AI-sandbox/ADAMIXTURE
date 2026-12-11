@@ -39,6 +39,38 @@ cdef extern from "blas_helper.h" nogil:
                              double* b_acc, double* p1_out, int n)
 
 
+cdef extern from "fast_cpu.h" nogil:
+    int adm_fast_available()
+    size_t adm_fast_np(size_t N)
+    size_t adm_fe_ws_bytes(int K)
+    void adm_fe_prepare(const double* Q, size_t N, size_t Np, int K,
+                        size_t i0, size_t i1, float* Qt)
+    void adm_fe_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P,
+                     size_t j0, int c, const float* Qt,
+                     double* A, double* B, double* T, void* ws)
+    void adm_fl_prepare(const double* Q, size_t N, size_t Np, int K,
+                        size_t i0, size_t i1, double* Qt)
+    double adm_fl_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P,
+                       size_t j0, int c, const double* Qt, void* ws)
+    enum:
+        ADM_FE_TILE
+        ADM_FL_TILE
+        ADM_FL_KMAX
+
+_FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
+cdef bint _use_fast = (adm_fast_available() != 0) and _FAST_ENV
+
+
+cpdef bint fast_enabled():
+    return _use_fast
+
+
+cpdef void set_fast(bint enabled):
+    """Selects the fused EM kernels (default when available) or the original ones."""
+    global _use_fast
+    _use_fast = enabled and adm_fast_available() != 0
+
+
 cdef enum:
     EM_SNP_TILE = 128
     EM_IND_TILE = 1040
@@ -634,6 +666,7 @@ cdef void _em_finalize_q_ind(
     const double* inv_q_bat,
     const double* q_red_all,
     size_t red_thr_stride,
+    size_t ld,
     double* m_Q,
     double* v_Q,
     int n_threads,
@@ -676,11 +709,11 @@ cdef void _em_finalize_q_ind(
         cnt_sum = 0.0
         for t in range(n_threads):
             thr_red = q_red_all + <size_t>t * red_thr_stride
-            b_sum += thr_red[<size_t>K * N + i]
+            b_sum += thr_red[<size_t>K * ld + i]
             for k in range(K):
-                q_t_ptr[k] += thr_red[<size_t>k * N + i]
+                q_t_ptr[k] += thr_red[<size_t>k * ld + i]
             if count_q_bat:
-                cnt_sum += thr_red[(<size_t>K + 1) * N + i]
+                cnt_sum += thr_red[(<size_t>K + 1) * ld + i]
 
         for k in range(K):
             q_t_ptr[k] += b_sum
@@ -717,6 +750,197 @@ cdef void _em_finalize_q_ind(
             qt_in_row[k] = q_t_ptr[k]
 
 
+cdef double _ll_fast_em(const uint8_t* G, int M, int N, const double* P, const double* Q,
+                        int K, int* err) noexcept nogil:
+    """Fused float64 log-likelihood (same kernel as tools.loglikelihood_packed)."""
+    cdef:
+        size_t Np = adm_fast_np(<size_t>N)
+        int n_prep = <int>((Np + 1023) // 1024)
+        int n_tiles = (M + ADM_FL_TILE - 1) // ADM_FL_TILE
+        int blk, tile, c
+        size_t i0, i1, j0
+        double ll = 0.0
+        double* Qt4 = <double*>malloc(<size_t>K * Np * sizeof(double))
+    if Qt4 == NULL:
+        err[0] = 1
+        return 0.0
+    for blk in prange(n_prep, schedule='static'):
+        i0 = <size_t>blk * 1024
+        i1 = i0 + 1024
+        if i1 > Np:
+            i1 = Np
+        adm_fl_prepare(Q, <size_t>N, Np, K, i0, i1, Qt4)
+    for tile in prange(n_tiles, schedule='dynamic', chunksize=2):
+        j0 = <size_t>tile * ADM_FL_TILE
+        c = M - <int>j0
+        if c > ADM_FL_TILE:
+            c = ADM_FL_TILE
+        ll += adm_fl_tile(G, <size_t>N, Np, K, P, j0, c, Qt4, NULL)
+    free(Qt4)
+    return ll
+
+
+cdef int _run_em_core_fast(
+    const uint8_t* G,
+    double* P,
+    double* P_out,
+    double* Q,
+    double* Q_out,
+    double* Q_T,
+    double* q_bat,
+    const double* inv_q_bat,
+    double* m_P,
+    double* v_P,
+    double* m_Q,
+    double* v_Q,
+    double alpha,
+    double beta1,
+    double beta2,
+    double epsilon,
+    int adam_t,
+    bint accumulate_q_t,
+    bint do_q_em,
+    bint do_adam_p,
+    bint do_adam_q,
+    bint compute_ll,
+    double* ll_out,
+    int M,
+    int N,
+    int K,
+) noexcept nogil:
+    """EM / Adam-EM pass with the fused float32 statistics kernel (fast_cpu.h).
+    Returns 1 (nothing done) when the per-thread buffers would be too large."""
+    cdef:
+        int n_threads = omp.omp_get_max_threads()
+        size_t Np = adm_fast_np(<size_t>N)
+        size_t red_stride, ws_bytes
+        int n_tiles = (M + ADM_FE_TILE - 1) // ADM_FE_TILE
+        int n_prep = <int>((Np + 1023) // 1024)
+        int tile, blk, c, r, k, i, tid
+        size_t j0, i0, i1
+        int alloc_err = 0
+        int* err_ptr = &alloc_err
+        bint ok
+        float* Qt
+        double* red
+        double* T_thr
+        double* AB
+        double* A
+        double* Bm
+        void* ws
+        double* p_row
+        double* po_row
+        double* mp_row
+        double* vp_row
+        const double* a_row
+        const double* b_row
+        double pk, ak, bk, denom, p_em, delta, m_new, v_new, step_val
+        double beta1_t, beta2_t, m_scale, v_sqrt, step_scale, eps_scaled
+        double one_m_beta1 = 1.0 - beta1
+        double one_m_beta2 = 1.0 - beta2
+
+    if n_threads < 1:
+        n_threads = 1
+    red_stride = (<size_t>K + 1) * Np
+    if <size_t>n_threads * red_stride * sizeof(double) > (<size_t>512 << 20):
+        return 1
+    if compute_ll and K > ADM_FL_KMAX:
+        return 1
+
+    if compute_ll and ll_out != NULL:
+        ll_out[0] = _ll_fast_em(G, M, N, P, Q, K, err_ptr)
+        if alloc_err:
+            return -1
+
+    Qt = <float*>malloc(<size_t>K * Np * sizeof(float))
+    red = <double*>calloc(<size_t>n_threads * red_stride, sizeof(double))
+    if Qt == NULL or red == NULL:
+        free(red)
+        free(Qt)
+        return -1
+    for blk in prange(n_prep, schedule='static'):
+        i0 = <size_t>blk * 1024
+        i1 = i0 + 1024
+        if i1 > Np:
+            i1 = Np
+        adm_fe_prepare(Q, <size_t>N, Np, K, i0, i1, Qt)
+
+    if do_adam_p or do_adam_q:
+        beta1_t = pow(beta1, adam_t)
+        beta2_t = pow(beta2, adam_t)
+        m_scale = 1.0 / (1.0 - beta1_t) if beta1_t != 1.0 else 1.0
+        v_sqrt = sqrt(1.0 - beta2_t) if beta2_t != 1.0 else 1.0
+        step_scale = alpha * m_scale * v_sqrt
+        eps_scaled = epsilon * v_sqrt
+    else:
+        step_scale = 0.0
+        eps_scaled = 0.0
+
+    ws_bytes = adm_fe_ws_bytes(K)
+    with parallel(num_threads=n_threads):
+        tid = omp.omp_get_thread_num()
+        T_thr = red + <size_t>tid * red_stride
+        ws = malloc(ws_bytes)
+        AB = <double*>malloc(<size_t>2 * ADM_FE_TILE * K * sizeof(double))
+        ok = (ws != NULL) and (AB != NULL)
+        if not ok:
+            err_ptr[0] = 1
+        for tile in prange(n_tiles, schedule='dynamic', chunksize=1):
+            if ok:
+                j0 = <size_t>tile * ADM_FE_TILE
+                c = M - <int>j0
+                if c > ADM_FE_TILE:
+                    c = ADM_FE_TILE
+                A = AB
+                Bm = AB + <size_t>ADM_FE_TILE * K
+                adm_fe_tile(G, <size_t>N, Np, K, P, j0, c, Qt, A, Bm, T_thr, ws)
+                for r in range(c):
+                    p_row = P + (j0 + r) * K
+                    a_row = A + <size_t>r * K
+                    b_row = Bm + <size_t>r * K
+                    if do_adam_p:
+                        mp_row = m_P + (j0 + r) * K
+                        vp_row = v_P + (j0 + r) * K
+                        for k in range(K):
+                            pk = p_row[k]
+                            ak = a_row[k]
+                            bk = b_row[k]
+                            denom = pk * ak + (1.0 - pk) * bk
+                            p_em = _clip_to_domain((ak * pk) / denom if denom > 0.0 else 0.0)
+                            delta = p_em - pk
+                            m_new = beta1 * mp_row[k] + one_m_beta1 * delta
+                            v_new = beta2 * vp_row[k] + one_m_beta2 * delta * delta
+                            mp_row[k] = m_new
+                            vp_row[k] = v_new
+                            step_val = step_scale * m_new / (sqrt(v_new) + eps_scaled)
+                            p_row[k] = _clip_to_domain(pk + step_val)
+                    elif P_out != NULL:
+                        po_row = P_out + (j0 + r) * K
+                        for k in range(K):
+                            pk = p_row[k]
+                            ak = a_row[k]
+                            bk = b_row[k]
+                            denom = pk * ak + (1.0 - pk) * bk
+                            po_row[k] = _clip_to_domain((ak * pk) / denom if denom > 0.0 else 0.0)
+        free(AB)
+        free(ws)
+
+    if not alloc_err:
+        for i in prange(N, schedule='static'):
+            _em_finalize_q_ind(
+                i, Q, Q_out, Q_T, q_bat, inv_q_bat,
+                red, red_stride, Np,
+                m_Q, v_Q, n_threads, N, K,
+                True, accumulate_q_t, False,
+                do_q_em, do_adam_q,
+                beta1, one_m_beta1, beta2, one_m_beta2,
+                step_scale, eps_scaled,
+            )
+    free(red)
+    free(Qt)
+    return -1 if alloc_err else 0
+
+
 cdef int _run_em_core(
     const uint8_t* G,
     double* P,
@@ -749,7 +973,7 @@ cdef int _run_em_core(
     int K,
 ) noexcept nogil:
     cdef:
-        int n_threads, n_tiles, tile, i, k, lk, c_max, n_max, prev_blas
+        int n_threads, n_tiles, tile, i, k, lk, c_max, n_max, prev_blas, rc
         size_t qt_d, ll_d, ws_thr_d, q_red_d, needed_bytes, per_ind_q, red_thr_stride
         uintptr_t aligned_addr
         bint use_lockfree
@@ -771,6 +995,13 @@ cdef int _run_em_core(
         if compute_ll and ll_out != NULL:
             ll_out[0] = 0.0
         return 0
+    if _use_fast and not count_q_bat:
+        rc = _run_em_core_fast(G, P, P_out, Q, Q_out, Q_T, q_bat, inv_q_bat,
+                               m_P, v_P, m_Q, v_Q, alpha, beta1, beta2, epsilon, adam_t,
+                               accumulate_q_t, do_q_em, do_adam_p, do_adam_q,
+                               compute_ll, ll_out, M, N, K)
+        if rc != 1:
+            return rc
 
     n_threads = omp.omp_get_max_threads()
     if n_threads < 1:
@@ -847,7 +1078,7 @@ cdef int _run_em_core(
         for i in prange(N, schedule='static'):
             _em_finalize_q_ind(
                 i, Q, Q_out, Q_T, q_bat, inv_q_bat,
-                q_red_all, red_thr_stride,
+                q_red_all, red_thr_stride, <size_t>N,
                 m_Q, v_Q, n_threads, N, K,
                 use_lockfree, accumulate_q_t, count_q_bat,
                 do_q_em, do_adam_q,

@@ -5,6 +5,7 @@ import time
 import torch
 
 from ..src import utils
+from . import fused_gpu
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
 log = logging.getLogger(__name__)
@@ -60,8 +61,15 @@ def _mapPQ_gpu(P: torch.Tensor, Q: torch.Tensor) -> None:
     torch.clamp_(Q, 1e-5, 1.0 - 1e-5)
     Q.div_(Q.sum(dim=1, keepdim=True))
 
+def _use_fused(G: torch.Tensor, P: torch.Tensor, M: int) -> bool:
+    """True when the fused packed CUDA kernels apply (CUDA float64 P, packed G)."""
+    return (P.device.type == "cuda" and P.dtype == torch.float64
+            and utils.is_packed_genotype_tensor(G, M)
+            and utils.fused_enabled(G, P.size(1)))
+
+
 # Compilation
-_mapPQ_compiled = torch.compile(_mapPQ_gpu, disable=not hasattr(torch, "compile"))
+_mapPQ_compiled = utils.lazy_compile(_mapPQ_gpu)
 
 
 def _grad_hess_q_chunk(
@@ -144,8 +152,8 @@ def _grad_hess_p_chunk(
     return Xtz, XtX
 
 
-_grad_hess_q_chunk_compiled = torch.compile(_grad_hess_q_chunk, disable=not hasattr(torch, "compile"))
-_grad_hess_p_chunk_compiled = torch.compile(_grad_hess_p_chunk, disable=not hasattr(torch, "compile"))
+_grad_hess_q_chunk_compiled = utils.lazy_compile(_grad_hess_q_chunk)
+_grad_hess_p_chunk_compiled = utils.lazy_compile(_grad_hess_p_chunk)
 
 
 def compute_grad_hess_Q_gpu(G: torch.Tensor, Q: torch.Tensor, P: torch.Tensor,
@@ -170,6 +178,9 @@ def compute_grad_hess_Q_gpu(G: torch.Tensor, Q: torch.Tensor, P: torch.Tensor,
     Returns:
         None
     """
+    if _use_fused(G, P, M):
+        fused_gpu.q_grad_hess(G, P, Q, M, XtX_q, Xtz_q, chunk_size)
+        return
     XtX_q.zero_()
     Xtz_q.zero_()
     for i in range(0, M, chunk_size):
@@ -205,6 +216,9 @@ def compute_grad_hess_P_gpu(G: torch.Tensor, Q: torch.Tensor, P: torch.Tensor,
     Returns:
         None
     """
+    if _use_fused(G, P, M):
+        fused_gpu.p_grad_hess(G, P, Q, M, XtX_p, Xtz_p, chunk_size)
+        return
     XtX_p.zero_()
     Xtz_p.zero_()
     for i in range(0, M, chunk_size):

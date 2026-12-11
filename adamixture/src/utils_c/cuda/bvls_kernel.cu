@@ -2,6 +2,7 @@
 #include <ATen/ATen.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <c10/cuda/CUDAStream.h>
 
 #define MAX_K 64
 #define BPP_MAX_ITER 50
@@ -175,7 +176,7 @@ void launch_bvls_bpp_kernel(
     int threads = 256;
     int blocks = (M + threads - 1) / threads;
 
-    bvls_bpp_kernel<KMAX><<<blocks, threads>>>(
+    bvls_bpp_kernel<KMAX><<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
         A.data_ptr<double>(),
         B.data_ptr<double>(),
         X0.data_ptr<double>(),
@@ -197,7 +198,9 @@ torch::Tensor batch_bvls_bpp_cuda(
     TORCH_CHECK(A.size(0) == K && A.size(1) == K, "A must be K x K");
 
     auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(B.device());
-    torch::Tensor A_inv = at::linalg_inv(A);
+    // linalg_inv_ex: no error check, so no device-to-host sync per call (A is a
+    // small Gram matrix of clamped, normalised factors and is positive definite).
+    torch::Tensor A_inv = std::get<0>(at::linalg_inv_ex(A));
     torch::Tensor X0 = at::matmul(B, A_inv.transpose(0, 1)).contiguous();
     torch::Tensor X = torch::empty({M, K}, opts);
 
