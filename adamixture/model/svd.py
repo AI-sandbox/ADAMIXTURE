@@ -70,7 +70,7 @@ def _RSVD_once(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
     n_batches = int(np.ceil(M / chunk))
     # Fused passes decode the genotypes tile by tile instead of materialising
     # float chunks (ADAMIXTURE_CPU_FAST=0 restores the chunked BLAS passes).
-    fused = tools.fast_enabled()
+    fused = tools.svd_fast_enabled()
 
     # Internal buffers
     accum_mat = np.zeros((N, k_prime), dtype=np.float32)

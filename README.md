@@ -238,14 +238,12 @@ Key arguments:
 
 ## Memory requirements
 
-For one default BR-QN fit, let **N** = individuals, **M** = SNPs, **K** = populations,
-and **C** = `min(--chunk_size, M)` (default chunk size: 8192). Rough working-memory
-estimates in **bytes** are:
+For one default BR-QN fit, let **N** = individuals, **M** = SNPs, and **K** = populations.
+Rough working-memory estimates in **bytes** are:
 
 | Device | Approximate memory |
 |---|---|
-| CPU RAM (x86\_64 AVX2) | `N*M/4 + 8*N*K² + 96*K*(M+N)` |
-| CPU RAM (non-AVX2 / ARM) | `N*M/4 + max(4*C*N, 8*N*K² + 96*K*(M+N))` |
+| CPU RAM | `N*M/4 + 8*N*K² + 96*K*(M+N)` |
 | CUDA GPU VRAM | `8*(M+3*N)*K² + 160*K*(M+N)` *(+ `N*M/4` when GPU-resident)* |
 
 Divide by `2^30` for GiB and allow headroom for runtime overhead, CV, and multi-K runs. Apple MPS uses shared memory and mostly FP32 buffers, so the CUDA estimate does not directly apply.
