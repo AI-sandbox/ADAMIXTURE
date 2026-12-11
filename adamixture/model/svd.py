@@ -36,7 +36,7 @@ def eigSVD(X: np.ndarray, k: int | None = None) -> tuple[np.ndarray, np.ndarray,
     return U, S, V
 
 def RSVD(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
-         power: int, tol: float, chunk: int = 8192) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+         power: int, tol: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Description:
     Randomized Singular Value Decomposition with Dynamic Shifts (dashSVD)
@@ -51,12 +51,10 @@ def RSVD(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
         seed (int): Random seed for the projection basis.
         power (int): Number of power iterations for subspace refinement.
         tol (float): Relative error tolerance for convergence.
-        chunk (int): Unused (kept for caller compatibility).
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray]: (U matrix, S vector, V matrix).
     """
-    del chunk
     t0 = time.time()
     G = utils.ensure_packed(G, M)
     rng = np.random.default_rng(seed)

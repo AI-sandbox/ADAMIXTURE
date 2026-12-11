@@ -86,7 +86,7 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
         log.info("    Frequencies calculated...\n")
         if compute_svd:
             log.info("    Running SVD...\n")
-            U, S, V = RSVD(G, N, M, f, K_max, seed, power, tol_svd, chunk_size)
+            U, S, V = RSVD(G, N, M, f, K_max, seed, power, tol_svd)
         else:
             U, S, V = None, None, None
     else:
@@ -297,7 +297,7 @@ def initialize_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int,
 
     if device_obj.type == 'cpu':
         log.info("    Running SVD...\n")
-        U, S, V = RSVD(G, N, M, f, K, seed, power, tol_svd, chunk_size)
+        U, S, V = RSVD(G, N, M, f, K, seed, power, tol_svd)
     else:
         from ..model.svd_gpu import SVD_gpu
         dev_target = device_obj.torch_device if hasattr(device_obj, 'torch_device') else device_obj

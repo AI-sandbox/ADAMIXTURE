@@ -32,7 +32,7 @@ def test_rsvd_runs_tiled_without_chunk_buffer() -> None:
     G = utils.ensure_packed(rng.integers(0, 4, size=(M, N), dtype=np.uint8), M)
     f = utils.calculate_frequencies_cpu(G, M, N, chunk_size=32)
 
-    U, S, V = svd.RSVD(G, N, M, f, K, seed=42, power=1, tol=0.1, chunk=64)
+    U, S, V = svd.RSVD(G, N, M, f, K, seed=42, power=1, tol=0.1)
     assert U.shape == (M, K) and S.shape == (K,) and V.shape == (N, K)
     assert np.all(np.isfinite(U)) and np.all(np.isfinite(S)) and np.all(np.isfinite(V))
 
