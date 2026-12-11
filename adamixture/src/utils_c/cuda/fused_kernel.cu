@@ -44,12 +44,6 @@ __device__ __forceinline__ float fast_rcp(float x) {
 // runs at 1/64 rate on consumer GPUs), which made the P pass 2-4x slower for K >= 5.
 __device__ __forceinline__ void pin_reg(float& x) { asm volatile("" : "+f"(x)); }
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-    return v;
-}
-
 __device__ __forceinline__ double warp_sum_d(double v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
@@ -1983,7 +1977,14 @@ void q_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
     auto stream = at::cuda::getCurrentCUDAStream();
     if (K <= FK_SPECIALIZED_MAX_K) {
         const int ni = env_int("ADAMIXTURE_QNI", K <= 6 ? 2 : 1);
-#define LAUNCH_Q_NI(KK, NN) do {                                                                        const int64_t bx = (N + 128 * NN - 1) / (128 * NN);                                              const int64_t spb = pick_snps_per_block(bx, m_count, sm_count(G), QTILE);                        dim3 grid((unsigned)bx, (unsigned)((m_count + spb - 1) / spb));                                  q_pass_kernel<KK, QTILE, NN><<<grid, 128, 0, stream>>>(                                              G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,                   m_count, spb, XtX.data_ptr<double>(), Xtz.data_ptr<double>());                           } while (0)
+#define LAUNCH_Q_NI(KK, NN) do {                                                                    \
+            const int64_t bx = (N + 128 * NN - 1) / (128 * NN);                                     \
+            const int64_t spb = pick_snps_per_block(bx, m_count, sm_count(G), QTILE);               \
+            dim3 grid((unsigned)bx, (unsigned)((m_count + spb - 1) / spb));                         \
+            q_pass_kernel<KK, QTILE, NN><<<grid, 128, 0, stream>>>(                                 \
+                G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,      \
+                m_count, spb, XtX.data_ptr<double>(), Xtz.data_ptr<double>());                      \
+        } while (0)
 #define LAUNCH_Q(KK) do { if (ni >= 2) LAUNCH_Q_NI(KK, 2); else LAUNCH_Q_NI(KK, 1); } while (0)
         FK_DISPATCH_K(K, LAUNCH_Q);
 #undef LAUNCH_Q
@@ -2032,7 +2033,10 @@ void p_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
             XtX.narrow(0, m_start, m_count).zero_();
             Xtz.narrow(0, m_start, m_count).zero_();
         }
-#define LAUNCH_P(KK) p_pass_own_kernel<KK><<<og.grid, 128, 0, stream>>>(                                  G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,                   m_count, og.tiles_per_chunk, XtX.data_ptr<double>(), Xtz.data_ptr<double>())
+#define LAUNCH_P(KK)                                                                                \
+        p_pass_own_kernel<KK><<<og.grid, 128, 0, stream>>>(                                         \
+            G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,          \
+            m_count, og.tiles_per_chunk, XtX.data_ptr<double>(), Xtz.data_ptr<double>())
         FK_DISPATCH_K(K, LAUNCH_P);
 #undef LAUNCH_P
     } else {
@@ -2075,8 +2079,18 @@ void loglik(const torch::Tensor& G, const torch::Tensor& P, const torch::Tensor&
     auto stream = at::cuda::getCurrentCUDAStream();
     if (K <= FK_SPECIALIZED_MAX_K) {
         const int ni = env_int("ADAMIXTURE_LNI", K <= 8 ? 4 : 2);
-#define LAUNCH_L_NI(KK, NN) do {                                                                        const int64_t bx = (N + 128 * NN - 1) / (128 * NN);                                              const int64_t spb = pick_snps_per_block(bx, m_count, sm_count(G), QTILE);                        dim3 grid((unsigned)bx, (unsigned)((m_count + spb - 1) / spb));                                  loglik_kernel<KK, QTILE, NN><<<grid, 128, 0, stream>>>(                                              G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,                   m_count, spb, out.data_ptr<double>());                                                   } while (0)
-#define LAUNCH_L(KK) do {                                                                               if (ni >= 4) LAUNCH_L_NI(KK, 4); else if (ni >= 2) LAUNCH_L_NI(KK, 2);                           else LAUNCH_L_NI(KK, 1);                                                                     } while (0)
+#define LAUNCH_L_NI(KK, NN) do {                                                                    \
+            const int64_t bx = (N + 128 * NN - 1) / (128 * NN);                                     \
+            const int64_t spb = pick_snps_per_block(bx, m_count, sm_count(G), QTILE);               \
+            dim3 grid((unsigned)bx, (unsigned)((m_count + spb - 1) / spb));                         \
+            loglik_kernel<KK, QTILE, NN><<<grid, 128, 0, stream>>>(                                 \
+                G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,      \
+                m_count, spb, out.data_ptr<double>());                                              \
+        } while (0)
+#define LAUNCH_L(KK) do {                                                                           \
+            if (ni >= 4) LAUNCH_L_NI(KK, 4); else if (ni >= 2) LAUNCH_L_NI(KK, 2);                  \
+            else LAUNCH_L_NI(KK, 1);                                                                \
+        } while (0)
         FK_DISPATCH_K(K, LAUNCH_L);
 #undef LAUNCH_L
 #undef LAUNCH_L_NI

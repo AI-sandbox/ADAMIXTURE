@@ -295,7 +295,7 @@ def main() -> None:
         sys.exit(1)
 
     raw_labels = _parse_labels_file(sup_path)
-    y, pop_to_int = _labels_to_y(raw_labels)
+    y, _ = _labels_to_y(raw_labels)
 
     K = int(y.max())
     assert K >= 2, f"Number of populations K (derived from labels) must be at least 2, but got {K}."

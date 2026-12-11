@@ -9,7 +9,7 @@ import numpy as np
 
 from ..model.als import ALS
 from ..model.br_qn import optimize_original
-from ..model.em_adam import emStep, optimize_parameters
+from ..model.em_adam import optimize_parameters
 from ..model.svd import RSVD
 from . import utils
 from .compat import Device, require_torch
