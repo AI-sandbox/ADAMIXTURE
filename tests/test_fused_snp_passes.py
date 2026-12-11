@@ -154,6 +154,31 @@ def test_q_grad_hess_generic_matches_reference(dev, M, N, K, chunk):
     assert rel_err(Xtz.cpu().numpy(), Xtz_ref) < 2e-5
 
 
+@pytest.mark.parametrize('side', ['p', 'q'])
+def test_generic_grad_hess_ignores_global_tf32(dev, side):
+    # The K > 16 path runs float32 cuBLAS GEMMs; a caller enabling TF32 globally must not
+    # degrade them, and the caller's setting must be restored afterwards.
+    M, N, K = 1001, 777, 35
+    g, packed, P, Q = make(M, N, K, seed=11 + K)
+    Qr = Q.astype(np.float32).astype(np.float64)
+    XtX_ref, Xtz_ref = (reference_p if side == 'p' else reference_q)(g, P, Qr)
+    rows = M if side == 'p' else N
+    Gt = torch.from_numpy(packed).to(dev)
+    Pt, Qt = torch.tensor(P, device=dev), torch.tensor(Q, device=dev)
+    XtX = torch.zeros((rows, K, K), dtype=torch.float64, device=dev)
+    Xtz = torch.zeros((rows, K), dtype=torch.float64, device=dev)
+    fn = fused_gpu.p_grad_hess if side == 'p' else fused_gpu.q_grad_hess
+    prev = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        fn(Gt, Pt, Qt, M, XtX, Xtz, M)
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+    assert rel_err(XtX.cpu().numpy(), XtX_ref) < 2e-5
+    assert rel_err(Xtz.cpu().numpy(), Xtz_ref) < 2e-5
+
+
 @pytest.mark.parametrize('M,N,K,chunk', Q_GENERIC_CASES)
 def test_loglik_generic_matches_reference(dev, M, N, K, chunk):
     g, packed, P, Q = make(M, N, K, seed=5 * M + N + K)
