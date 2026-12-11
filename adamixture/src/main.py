@@ -65,6 +65,7 @@ def main(args: argparse.Namespace, t0: float) -> int:
                 int(args.chunk_size), args.device,
                 original=(args.algorithm in ('brqn', 'sqpjump')), init_original=args.init,
                 q_hist=args.Q_hist,
+                solver=args.algorithm,
             )
 
             for K in k_values:
@@ -145,6 +146,7 @@ def main(args: argparse.Namespace, t0: float) -> int:
                 original=(args.algorithm in ('brqn', 'sqpjump')), init_original=args.init,
                 q_hist=args.Q_hist,
                 compute_svd=False,
+                solver=args.algorithm,
             )
 
             for K in k_values:

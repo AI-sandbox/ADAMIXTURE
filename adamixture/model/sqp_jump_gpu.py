@@ -103,6 +103,7 @@ def _optimize_jump_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, m
     n_hist = 0
     col = -1
     n_acc = 0
+    it = 0
 
     for it in range(1, max_iter + 1):
         it_start = time.time()
@@ -166,8 +167,6 @@ def _optimize_jump_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, m
     log.info(f"\n    Final log-likelihood: {ll_best:.1f} ({n_acc}/{it} jumps accepted)")
     bP, bQ = views(best)
     return bP.clone(), bQ.clone()
-
-
 
 
 def optimize_jump_gpu(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, max_iter: int,

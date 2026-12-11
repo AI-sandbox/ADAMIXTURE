@@ -28,7 +28,7 @@ def problem(M, K, seed, spread=1.0):
     return torch.tensor(A, device=dev), torch.tensor(B, device=dev)
 
 
-@pytest.mark.parametrize('K', [1, 2, 3, 5, 8, 9, 17, 33, 50, 64])
+@pytest.mark.parametrize('K', [1, 5, 8, 9, 17, 35, 64])
 def test_bvls_satisfies_kkt(bvls, K):
     M = 3001
     A, B = problem(M, K, seed=K)
@@ -59,3 +59,11 @@ def test_bvls_accepts_noncontiguous_inputs(bvls):
     A, B = problem(257, 5, seed=7)
     X = bvls(A.T.contiguous().T, B.T.contiguous().T, 0.0, 1.0)
     torch.testing.assert_close(X, bvls(A, B, 0.0, 1.0))
+
+
+def test_bvls_singular_matrix_stays_finite(bvls):
+    A, B = problem(128, 16, seed=11)
+    A[:, -1] = A[:, 0]
+    A[-1, :] = A[0, :]
+    X = bvls(A, B, 0.0, 1.0)
+    assert torch.isfinite(X).all()

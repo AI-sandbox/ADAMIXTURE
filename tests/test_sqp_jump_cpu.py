@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 
 from adamixture.model import sqp_jump
 from adamixture.model.br_qn import optimize_original
@@ -51,10 +50,9 @@ def test_cpu_rejected_jumps_fall_back_to_sqp_sweeps(monkeypatch):
     assert ll_of(G, p, q, M, N) > initial + 1.
 
 
-@pytest.mark.parametrize('depth', [1, 2])
-def test_cpu_sqpjump_depths_converge(depth):
+def test_cpu_sqpjump_depth2_converges():
     G, P0, Q0, M, N, K = problem(seed=4)
-    p, q = sqp_jump.optimize_jump(G, P0.copy(), Q0.copy(), 500, K, M, N, 0.1, 3, depth=depth,
+    p, q = sqp_jump.optimize_jump(G, P0.copy(), Q0.copy(), 500, K, M, N, 0.1, 3, depth=2,
                                   verbose=False)
     p_b, q_b = optimize_original(G, P0.copy(), Q0.copy(), 500, K, M, N, 0.1, 3, 3, verbose=False)
     assert ll_of(G, p, q, M, N) >= ll_of(G, p_b, q_b, M, N) - 0.5

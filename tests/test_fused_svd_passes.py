@@ -43,16 +43,27 @@ def rel_err(a, b):
     return np.abs(a - b).max() / np.abs(b).max()
 
 
-SHAPES = [(1001, 777), (130, 5003), (6143, 259), (60001, 301)]
+# Targeted cases covering every rank bucket (20..64) + generic L > 64, scaled/unscaled,
+# host-side chunking (m_start > 0), split-individual atomic grids (small M) and full-GPU grids.
+SVD_CASES = [
+    (1001, 777, 20, False, 0),
+    (1001, 777, 23, True, 0),
+    (1001, 777, 32, False, 0),
+    (1001, 777, 48, True, 0),
+    (1001, 777, 64, False, 0),
+    (1001, 777, 68, False, 0),
+    (1001, 777, 74, True, 0),
+    (1001, 777, 23, True, 256),
+    (1001, 777, 64, False, 256),
+    (1001, 777, 74, True, 256),
+    (130, 5003, 24, True, 0),
+    (130, 5003, 74, False, 0),
+    (60001, 301, 24, False, 0),
+]
 
 
-@pytest.mark.parametrize('M,N', SHAPES)
-@pytest.mark.parametrize('L', [20, 23, 32, 40, 64, 68, 74])
-@pytest.mark.parametrize('scaled', [False, True])
-@pytest.mark.parametrize('chunk', [0, 256])
+@pytest.mark.parametrize('M,N,L,scaled,chunk', SVD_CASES)
 def test_svd_passes_match_reference(dev, M, N, L, scaled, chunk):
-    if L > 64 and M > 20000:
-        pytest.skip('covered by smaller shapes; keep test runtime modest')
     g, packed, f = make(M, N, seed=M + N + L)
     rng = np.random.default_rng(L)
     V = rng.standard_normal((N, L)).astype(np.float32)

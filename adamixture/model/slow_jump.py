@@ -28,7 +28,7 @@ import numpy as np
 # The jump iterations cost about one log-likelihood evaluation each (BR-QN: two to five) and
 # gain less per iteration in the slow tail, so a BR-QN-style "stop when an iteration gains
 # less than tol" fires early. Scaling tol by this factor makes sqpjump stop at or above
-# BR-QN's final log-likelihood on the benchmark sets (see bench/RESULTS.md).
+# BR-QN's final log-likelihood.
 TOL_SCALE = 0.3
 DEFAULT_DEPTH = 1
 

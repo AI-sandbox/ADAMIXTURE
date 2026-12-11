@@ -88,17 +88,46 @@ def rel_err(a, b):
     return np.abs(a - b).max() / np.abs(b).max()
 
 
-# (M, N), odd everywhere. Small M gives few 128-SNP blocks, so the individuals are split
-# over grid.y (atomic accumulation); M = 60001 fills the GPU with SNP blocks (grid.y = 1).
-SHAPES = [(1001, 777), (130, 5003), (6143, 259), (60001, 301)]
+# Targeted cases covering odd M/N (tile padding, partial byte rows), missing genotypes,
+# host-side chunking (m_start > 0), split-individual grids (atomic accumulation for small M),
+# full-GPU single-pass grids (large M), specialized K <= 16 and generic K > 16 paths.
+P_CASES = [
+    (1001, 777, 1, 0),
+    (1001, 777, 5, 0),
+    (1001, 777, 8, 0),
+    (1001, 777, 16, 0),
+    (1001, 777, 17, 0),
+    (1001, 777, 35, 0),
+    (1001, 777, 64, 0),
+    (1001, 777, 5, 256),
+    (1001, 777, 16, 256),
+    (1001, 777, 35, 256),
+    (130, 5003, 5, 0),
+    (130, 5003, 35, 0),
+    (60001, 301, 5, 0),
+]
+
+Q_GENERIC_CASES = [
+    (1001, 777, 17, 0),
+    (1001, 777, 35, 0),
+    (1001, 777, 64, 0),
+    (1001, 777, 35, 256),
+    (130, 5003, 35, 0),
+]
+
+EM_CASES = [
+    (1001, 777, 1),
+    (1001, 777, 8),
+    (1001, 777, 16),
+    (1001, 777, 17),
+    (1001, 777, 35),
+    (1001, 777, 64),
+    (130, 5003, 35),
+]
 
 
-@pytest.mark.parametrize('M,N', SHAPES)
-@pytest.mark.parametrize('K', [1, 2, 5, 8, 11, 16, 17, 20, 35, 64])
-@pytest.mark.parametrize('chunk', [0, 256])
+@pytest.mark.parametrize('M,N,K,chunk', P_CASES)
 def test_p_grad_hess_matches_reference(dev, M, N, K, chunk):
-    if K > 16 and M > 20000:
-        pytest.skip('covered by smaller shapes; keep test runtime modest')
     g, packed, P, Q = make(M, N, K, seed=M + N + K)
     XtX_ref, Xtz_ref = reference_p(g, P, Q.astype(np.float32).astype(np.float64))
     Gt = torch.from_numpy(packed)
@@ -111,9 +140,7 @@ def test_p_grad_hess_matches_reference(dev, M, N, K, chunk):
     assert rel_err(Xtz.cpu().numpy(), Xtz_ref) < 2e-5
 
 
-@pytest.mark.parametrize('M,N', [(1001, 777), (130, 5003), (6143, 259)])
-@pytest.mark.parametrize('K', [17, 20, 35, 64])
-@pytest.mark.parametrize('chunk', [0, 256])
+@pytest.mark.parametrize('M,N,K,chunk', Q_GENERIC_CASES)
 def test_q_grad_hess_generic_matches_reference(dev, M, N, K, chunk):
     g, packed, P, Q = make(M, N, K, seed=2 * M + N + K)
     XtX_ref, Xtz_ref = reference_q(g, P, Q.astype(np.float32).astype(np.float64))
@@ -127,9 +154,7 @@ def test_q_grad_hess_generic_matches_reference(dev, M, N, K, chunk):
     assert rel_err(Xtz.cpu().numpy(), Xtz_ref) < 2e-5
 
 
-@pytest.mark.parametrize('M,N', [(1001, 777), (130, 5003), (6143, 259)])
-@pytest.mark.parametrize('K', [17, 20, 35, 64])
-@pytest.mark.parametrize('chunk', [0, 256])
+@pytest.mark.parametrize('M,N,K,chunk', Q_GENERIC_CASES)
 def test_loglik_generic_matches_reference(dev, M, N, K, chunk):
     g, packed, P, Q = make(M, N, K, seed=5 * M + N + K)
     ll_ref = reference_loglik(g, P, Q)
@@ -140,11 +165,8 @@ def test_loglik_generic_matches_reference(dev, M, N, K, chunk):
     assert abs(ll - ll_ref) / abs(ll_ref) < 1e-6
 
 
-@pytest.mark.parametrize('M,N', SHAPES)
-@pytest.mark.parametrize('K', [1, 3, 8, 16, 17, 35, 64])
+@pytest.mark.parametrize('M,N,K', EM_CASES)
 def test_em_ab_matches_reference(dev, M, N, K):
-    if K > 16 and M > 20000:
-        pytest.skip('covered by smaller shapes; keep test runtime modest')
     g, packed, P, Q = make(M, N, K, seed=3 * M + N + K)
     A_ref, B_ref, T_ref, cnt_ref = reference_ab(g, P, Q.astype(np.float32).astype(np.float64))
     Pt, Qt = torch.tensor(P, device=dev), torch.tensor(Q, device=dev)

@@ -6,7 +6,6 @@
 #include <c10/cuda/CUDAException.h>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <algorithm>
 
 #define MAX_K 64
@@ -501,13 +500,6 @@ bvls_bpp_warp_kernel(
     }
 }
 
-static inline bool bvls_use_warp(int K) {
-    const char* v = std::getenv("ADAMIXTURE_BVLS_WARP");
-    if (v && v[0] == '0') return false;
-    if (v && v[0] == '1') return true;
-    return K > 8;
-}
-
 static inline unsigned bvls_warp_blocks(int M, int wpb, const torch::Tensor& t) {
     int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, t.get_device());
@@ -582,27 +574,16 @@ torch::Tensor batch_bvls_bpp_cuda(
         Ac.data_ptr<double>(), W.data_ptr<double>(), A_inv.data_ptr<double>(), K);
     torch::Tensor X = torch::empty({M, K}, opts);
 
-    if (bvls_use_warp(K)) {
-        if (K <= 16)
-            launch_bvls_bpp_warp_kernel<16, 8>(Ac, A_inv, Bc, X, M, K, lower, upper);
-        else if (K <= 32)
-            launch_bvls_bpp_warp_kernel<32, 4>(Ac, A_inv, Bc, X, M, K, lower, upper);
-        else if (K <= 48)
-            launch_bvls_bpp_warp_kernel<48, 2>(Ac, A_inv, Bc, X, M, K, lower, upper);
-        else
-            launch_bvls_bpp_warp_kernel<64, 2>(Ac, A_inv, Bc, X, M, K, lower, upper);
-    } else if (K <= 8)
+    if (K <= 8)
         launch_bvls_bpp_kernel<8>(Ac, A_inv, Bc, X, M, K, lower, upper);
     else if (K <= 16)
-        launch_bvls_bpp_kernel<16>(Ac, A_inv, Bc, X, M, K, lower, upper);
+        launch_bvls_bpp_warp_kernel<16, 8>(Ac, A_inv, Bc, X, M, K, lower, upper);
     else if (K <= 32)
-        launch_bvls_bpp_kernel<32>(Ac, A_inv, Bc, X, M, K, lower, upper);
+        launch_bvls_bpp_warp_kernel<32, 4>(Ac, A_inv, Bc, X, M, K, lower, upper);
     else if (K <= 48)
-        launch_bvls_bpp_kernel<48>(Ac, A_inv, Bc, X, M, K, lower, upper);
-    else if (K <= 56)
-        launch_bvls_bpp_kernel<56>(Ac, A_inv, Bc, X, M, K, lower, upper);
+        launch_bvls_bpp_warp_kernel<48, 2>(Ac, A_inv, Bc, X, M, K, lower, upper);
     else
-        launch_bvls_bpp_kernel<64>(Ac, A_inv, Bc, X, M, K, lower, upper);
+        launch_bvls_bpp_warp_kernel<64, 2>(Ac, A_inv, Bc, X, M, K, lower, upper);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     return X;

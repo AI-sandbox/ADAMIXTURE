@@ -20,7 +20,8 @@ log = logging.getLogger(__name__)
 
 def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
           tol_svd: float, chunk_size: int, device: str | Any, original: bool = False,
-          init_original: str = 'random', q_hist: int = 3, compute_svd: bool = True) -> tuple:
+          init_original: str = 'random', q_hist: int = 3, compute_svd: bool = True,
+          solver: str = 'brqn') -> tuple:
     """
     Description:
     One-time initialisation shared across all K values in a sweep:
@@ -65,6 +66,7 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
 
     if original and init_original == 'random':
         if device_obj.type != 'cpu':
+            algorithm = solver if solver in ('brqn', 'sqpjump') else 'brqn'
             G = utils.manage_gpu_memory(
                 G,
                 device_obj,
@@ -72,7 +74,7 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
                 N,
                 K_max,
                 chunk_size,
-                'brqn',
+                algorithm,
                 q_hist,
                 include_initialization=False,
             )
@@ -88,7 +90,7 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
         else:
             U, S, V = None, None, None
     else:
-        algorithm = 'brqn' if original else 'adamem'
+        algorithm = (solver if solver in ('brqn', 'sqpjump') else 'brqn') if original else 'adamem'
         G = utils.manage_gpu_memory(G, device_obj, M, N, K_max, chunk_size, algorithm, q_hist)
 
         f = utils.calculate_frequencies_gpu(G, M, chunk_size, device_obj, threads_per_block)
