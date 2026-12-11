@@ -55,35 +55,42 @@ cpdef bint qn_extrapolate_ZAL(double[::1] x_qn, const double[::1] x_next, const 
         int q = n_cols
         int stride = q + 1
         int mat_size = q * stride
+        # Per-thread slot: the thread's partial [U^T(U - V) | U^T(x - x_next)] block plus
+        # its private q-length U - V scratch row (a function-scope C array would be shared
+        # by every thread of the parallel block).
+        int slot = mat_size + q
         int n_threads = openmp.omp_get_max_threads()
-        int tid, t
-        int alloc_err = 0
+        int tid, t, team
         Py_ssize_t k, start, end, chunk
         int i, j, inner_i, inner_j, idx, max_row
         double max_val, temp, pivot, trace, ridge, max_coeff
         double* thread_mats
         double* local_mat
-        double diff_UV[64]
+        double* diff_UV
         double diff_x, u_ik
 
     if n_threads < 1:
         n_threads = 1
-    if q <= 0 or q > 64:
+    if q <= 0:
         return False
 
-    thread_mats = <double*>calloc(<size_t>n_threads * <size_t>mat_size, sizeof(double))
+    thread_mats = <double*>calloc(<size_t>n_threads * <size_t>slot, sizeof(double))
     if thread_mats == NULL:
         raise MemoryError("Out of memory allocating ZAL extrapolation thread workspace")
 
-    # 1. Build U^T (U - V) and U^T (x - x_next) deterministically per thread
-    chunk = (dim + n_threads - 1) // n_threads
+    # 1. Build U^T (U - V) and U^T (x - x_next) per thread over contiguous ranges of
+    #    the actual team (which can be smaller than omp_get_max_threads()), then sum the
+    #    per-thread blocks in thread order.
     with nogil, parallel():
         tid = openmp.omp_get_thread_num()
+        team = openmp.omp_get_num_threads()
+        chunk = (dim + team - 1) // team
         start = <Py_ssize_t>tid * chunk
         end = start + chunk
         if end > dim:
             end = dim
-        local_mat = thread_mats + <size_t>tid * <size_t>mat_size
+        local_mat = thread_mats + <size_t>tid * <size_t>slot
+        diff_UV = local_mat + mat_size
         for k in range(start, end):
             diff_x = x[k] - x_next[k]
             for inner_j in range(q):
@@ -97,7 +104,7 @@ cpdef bint qn_extrapolate_ZAL(double[::1] x_qn, const double[::1] x_next, const 
     for idx in range(mat_size):
         temp = 0.0
         for t in range(n_threads):
-            temp += thread_mats[<size_t>t * <size_t>mat_size + idx]
+            temp += thread_mats[<size_t>t * <size_t>slot + idx]
         UtUmV_workspace[idx] = temp
     free(thread_mats)
 

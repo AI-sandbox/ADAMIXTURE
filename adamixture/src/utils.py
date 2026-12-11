@@ -771,6 +771,24 @@ def get_free_gpu_memory(device: Any) -> float:
     return round(free_for_tensors/(1024 ** 2), 2)
 
 
+# Bounded float64 temporaries of the GPU ZAL-QN Gram / step slices
+# (mirrors ZAL_SLICE_BYTES in adamixture/model/br_qn_gpu.py).
+ZAL_SLICE_BYTES = 48 << 20
+# Upper bound of the tiled cuBLAS scratch used by the K > 16 fused grad/Hess path
+# (fused_kernel.cu: ~64-130 MB for any K).
+GEMM_SCRATCH_BYTES = 160 << 20
+
+
+def zal_history_bytes(dim: int, q_hist: int) -> int:
+    """Float32 U/V history (dim x q each) plus the bounded float64 slice temporaries."""
+    return 2 * dim * q_hist * 4 + ZAL_SLICE_BYTES
+
+
+def gemm_scratch_bytes(K: int) -> int:
+    """Scratch VRAM of the K > 16 cuBLAS grad/Hess path (0 for the K <= 16 kernels)."""
+    return GEMM_SCRATCH_BYTES if K > 16 else 0
+
+
 def manage_gpu_memory(
     G: Any,
     device: Any,
@@ -849,17 +867,19 @@ def manage_gpu_memory(
             optimizer_total = (8 * M * K + 8 * N * K + N) * bytes_per_float64
         elif algorithm == 'brqn':
             hessian_total = ((M + N) * K * K + (M + N) * K) * bytes_per_float64
-            qn_history_total = 3 * dim * q_hist * bytes_per_float64
+            qn_history_total = zal_history_bytes(dim, q_hist)
             parameter_total = 9 * dim * bytes_per_float64
             # SQP outputs and the float32 copies of Q read by the kernels.
             optimizer_total = (hessian_total + qn_history_total + parameter_total
-                               + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32)
+                               + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32
+                               + gemm_scratch_bytes(K))
         elif algorithm == 'sqpjump':
             hessian_total = ((M + N) * K * K + (M + N) * K) * bytes_per_float64
             # 5 flat iterates + 2 * depth (default 1) secant columns + SQP outputs + float32 Q copies
             parameter_total = 7 * dim * bytes_per_float64
             optimizer_total = (hessian_total + parameter_total
-                               + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32)
+                               + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32
+                               + gemm_scratch_bytes(K))
         else:
             raise ValueError(f"Unknown algorithm for GPU memory estimate: {algorithm}")
     elif algorithm == 'adamem':
@@ -878,7 +898,7 @@ def manage_gpu_memory(
         # Hessian/gradient buffers, QN history, current/next/best parameter
         # vectors, and chunk temporaries from the P/Q SQP updates.
         hessian_total = ((M + N) * K * K + (M + N) * K) * bytes_per_float64
-        qn_history_total = 3 * dim * q_hist * bytes_per_float64
+        qn_history_total = zal_history_bytes(dim, q_hist)
         parameter_total = 9 * dim * bytes_per_float64
         q_update_chunk_total = (
             (7 * chunk_rows * N + 2 * N * K * K + 2 * N * K + chunk_rows * K)

@@ -69,6 +69,15 @@ def _use_fused(G: torch.Tensor, P: torch.Tensor, M: int) -> bool:
             and utils.fused_enabled(G, P.size(1)))
 
 
+# Row-slice length for the float64 ZAL Gram / step products: each slice holds about three
+# (rows x n_cols) float64 temporaries, kept near ZAL_SLICE_BYTES whatever dim is.
+ZAL_SLICE_BYTES = 48 << 20
+
+
+def _zal_slice_rows(n_cols: int) -> int:
+    return max(4096, ZAL_SLICE_BYTES // (3 * 8 * max(1, n_cols)))
+
+
 # Compilation
 _mapPQ_compiled = utils.lazy_compile(_mapPQ_gpu)
 
@@ -331,20 +340,32 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
         _flatten_PQ_gpu_inplace(P_next, Q_next, x_next_buf)
         _flatten_PQ_gpu_inplace(P_next2, Q_next2, x_next2_buf)
 
+        # x_qn is free until the QN step: use it as scratch for the secant differences.
         col = (it - 1) % Q_hist
-        U[:, col].copy_((x_next_buf - x_buf).to(torch.float32))
-        V[:, col].copy_((x_next2_buf - x_next_buf).to(torch.float32))
+        torch.sub(x_next_buf, x_buf, out=x_qn)
+        U[:, col].copy_(x_qn)
+        torch.sub(x_next2_buf, x_next_buf, out=x_qn)
+        V[:, col].copy_(x_qn)
 
         n_cols = min(it, Q_hist)
         U_sub = U[:, :n_cols]
         V_sub = V[:, :n_cols]
 
-        # Build tiny (n_cols x n_cols) Gram + RHS in float64 (float32 on MPS) to avoid cancellation when U ~ V
+        # Tiny (n_cols x n_cols) Gram + RHS accumulated in float64 (float32 on MPS) to avoid
+        # cancellation when U ~ V, over row slices so the float64 temporaries stay bounded.
         gram_dtype = torch.float64 if device.type != "mps" else torch.float32
-        U_d = U_sub.to(gram_dtype)
-        V_d = V_sub.to(gram_dtype)
-        LHS = (U_d.T @ (U_d - V_d)).cpu().numpy().astype(np.float64)
-        RHS = (U_d.T @ (x_buf - x_next_buf).to(gram_dtype)).cpu().numpy().astype(np.float64)
+        torch.sub(x_buf, x_next_buf, out=x_qn)
+        LHS_t = torch.zeros((n_cols, n_cols), dtype=gram_dtype, device=device)
+        RHS_t = torch.zeros(n_cols, dtype=gram_dtype, device=device)
+        rows = _zal_slice_rows(n_cols)
+        for s in range(0, dim, rows):
+            e = min(s + rows, dim)
+            U_c = U_sub[s:e].to(gram_dtype)
+            LHS_t.addmm_(U_c.T, U_c - V_sub[s:e].to(gram_dtype))
+            RHS_t.addmv_(U_c.T, x_qn[s:e].to(gram_dtype))
+            del U_c
+        LHS = LHS_t.cpu().numpy().astype(np.float64)
+        RHS = RHS_t.cpu().numpy().astype(np.float64)
 
         trace = float(np.abs(np.diag(LHS)).sum())
         ridge = max(1e-12 * (trace / n_cols), 1e-300)
@@ -362,7 +383,9 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
         if ok_qn:
             alpha_d = torch.from_numpy(alpha_np).to(device=device, dtype=gram_dtype)
             # Damped pre-projection step toward x_next2: x_qn(scale) = x_next2 + scale * ((x_next - V @ alpha) - x_next2)
-            torch.sub(x_next_buf, (V_d @ alpha_d).to(dtype), out=x_buf)
+            for s in range(0, dim, rows):
+                e = min(s + rows, dim)
+                torch.sub(x_next_buf[s:e], (V_sub[s:e].to(gram_dtype) @ alpha_d).to(dtype), out=x_buf[s:e])
             x_buf.sub_(x_next2_buf)
             for scale in (1.0, 0.5, 0.25):
                 torch.add(x_next2_buf, x_buf, alpha=scale, out=x_qn)

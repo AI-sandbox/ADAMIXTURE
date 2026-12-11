@@ -183,7 +183,7 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
             x_qn, x_next_buf, x_buf, U, V, n_cols, dim, UtUmV_workspace, coeff_workspace
         )
         accept_qn = False
-        if ok_qn is not False:
+        if ok_qn:
             for attempt, scale in enumerate((1.0, 0.5, 0.25)):
                 if attempt > 0:
                     qn_apply_ZAL(x_qn, x_next_buf, x_next2_buf, V, n_cols, dim, coeff_workspace, scale)
@@ -192,9 +192,6 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
                 ll_qn = tools.loglikelihood_packed(G.ctypes.data, M, N, P_qn, Q_qn)
                 if ll_qn > ll_base:
                     accept_qn = True
-                    break
-                if ok_qn is None:
-                    # Custom monkeypatched qn_extrapolate_ZAL did not populate coeff_workspace
                     break
         ll_new = ll_qn if accept_qn else ll_base
 
