@@ -21,7 +21,9 @@ def eigSVD_gpu(C: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tenso
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]: (U, S, V) matrices from SVD.
     """
     device = C.device
-    cov = C @ C.transpose(-2, -1)
+    orig_dtype = C.dtype
+    C_work = C.to(torch.float64) if device.type != 'mps' else C
+    cov = C_work @ C_work.transpose(-2, -1)
 
     # Use native MPS eigh if supported (PyTorch >= 2.14); fallback to CPU otherwise
     if device.type == 'mps' and not utils.supports_mps_linalg():
@@ -30,12 +32,12 @@ def eigSVD_gpu(C: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tenso
     else:
         D, V = torch.linalg.eigh(cov)
 
-    S = torch.sqrt(D)
-    U = (C.transpose(-2, -1) @ V) / S
+    S = torch.sqrt(torch.clamp(D, min=0.0))
+    U = (C_work.transpose(-2, -1) @ V) / torch.clamp(S, min=1e-12)
 
     idx = torch.arange(V.shape[1]-1, -1, -1, device=device)
     U, S, V = U[:, idx], S.flip(0), V[:, idx]
-    return U, S, V
+    return U.to(orig_dtype), S.to(orig_dtype), V.to(orig_dtype)
 
 def _SVD_gpu_once(G: torch.Tensor, N: int, M: int, f: torch.Tensor, k: int, seed: int,
                   power: int, tol: float, chunk_size: int, device: torch.device,

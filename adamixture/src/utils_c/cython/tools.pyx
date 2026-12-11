@@ -2,7 +2,7 @@
 cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport fmax, fmin, log, sqrtf, sqrt
-from libc.stdlib cimport free, malloc
+from libc.stdlib cimport calloc, free, malloc
 from libc.stdint cimport uint8_t, uint32_t, uintptr_t, int32_t, uint64_t
 
 import numpy as np
@@ -37,6 +37,9 @@ cdef extern from "fast_cpu.h" nogil:
     void adm_fs_xtp_block(const uint8_t* G, size_t N, size_t M, int kp,
                           const float* f, const float* w, const float* Pin,
                           size_t i0, int nb, float* out, void* ws)
+    void adm_fs_xtx_tile(const uint8_t* G, size_t N, size_t Np, int kp,
+                         const float* f, const float* w, size_t j0, int c,
+                         const float* Ot, double* H, void* ws)
     double adm_fl_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P,
                        size_t j0, int c, const double* Qt, void* ws)
     void adm_log_array(const double* x, double* y, size_t n)
@@ -859,3 +862,80 @@ cpdef void svd_xtp(const uint8_t[:, ::1] G, const int M, const int N,
         free(ws)
     if err:
         raise MemoryError("svd_xtp")
+
+
+cpdef bint svd_xtx_o(const uint8_t[:, ::1] G, const int M, const int N,
+                     const float[::1] f, const float[::1] w,
+                     const float[:, ::1] O, float[:, ::1] out):
+    """
+    Fused single-pass power iteration: out = X^T (X O), avoiding the M x kp
+    intermediate buffer and keeping packed genotype tiles hot in cache.
+    Returns True if executed, or False if per-thread workspace exceeds 256 MB
+    (caller falls back to svd_xo + svd_xtp).
+    """
+    cdef:
+        int kp = <int>O.shape[1]
+        size_t Np = adm_fast_np(<size_t>N)
+        int n_threads = omp.omp_get_max_threads()
+        int n_tiles = (M + ADM_FS_TILE - 1) // ADM_FS_TILE
+        int n_prep = <int>((Np + 1023) // 1024)
+        size_t per_thread_elems = <size_t>kp * Np
+        size_t total_bytes
+        int tile, blk, c, tid, t, k, err = 0
+        int* errp = &err
+        size_t i0, i1, j0, i
+        const float* wp = &w[0] if w is not None else NULL
+        float* Ot
+        double* H_all
+        double* H_t
+        double acc
+        void* ws
+    if O.shape[0] != N or out.shape[0] != N or out.shape[1] != kp:
+        raise ValueError("svd_xtx_o: shape mismatch")
+    if M <= 0 or N <= 0:
+        return True
+    if n_threads < 1:
+        n_threads = 1
+    total_bytes = <size_t>n_threads * per_thread_elems * sizeof(double)
+    if total_bytes > (<size_t>256 << 20):
+        return False
+    Ot = <float*>malloc(<size_t>kp * Np * sizeof(float))
+    H_all = <double*>calloc(<size_t>n_threads * per_thread_elems, sizeof(double))
+    if Ot == NULL or H_all == NULL:
+        free(H_all)
+        free(Ot)
+        return False
+    with nogil:
+        for blk in prange(n_prep, schedule='static'):
+            i0 = <size_t>blk * 1024
+            i1 = i0 + 1024
+            if i1 > Np:
+                i1 = Np
+            adm_fs_prepare(&O[0, 0], <size_t>N, Np, kp, i0, i1, Ot)
+        with parallel():
+            tid = omp.omp_get_thread_num()
+            H_t = H_all + <size_t>tid * per_thread_elems
+            ws = malloc(adm_fs_ws_bytes(kp))
+            if ws == NULL:
+                errp[0] = 1
+            for tile in prange(n_tiles, schedule='dynamic', chunksize=2):
+                if ws != NULL:
+                    j0 = <size_t>tile * ADM_FS_TILE
+                    c = M - <int>j0
+                    if c > ADM_FS_TILE:
+                        c = ADM_FS_TILE
+                    adm_fs_xtx_tile(&G[0, 0], <size_t>N, Np, kp, &f[0], wp, j0, c,
+                                    Ot, H_t, ws)
+            free(ws)
+        if err == 0:
+            for i in prange(<size_t>N, schedule='static'):
+                for k in range(kp):
+                    acc = 0.0
+                    for t in range(n_threads):
+                        acc = acc + H_all[<size_t>t * per_thread_elems + <size_t>k * Np + i]
+                    out[i, k] = <float>acc
+    free(H_all)
+    free(Ot)
+    if err:
+        raise MemoryError("svd_xtx_o")
+    return True
