@@ -2,6 +2,7 @@ import logging
 import sys
 import time
 
+import numpy as np
 import torch
 
 from ..src import utils
@@ -273,11 +274,10 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
     XtX_p = torch.zeros((M, K, K), dtype=dtype, device=device)
     Xtz_p = torch.zeros((M, K), dtype=dtype, device=device)
 
-    # QN history buffers
+    # QN history buffers in float32 (halves ZAL VRAM & bandwidth; no UV_diff needed)
     dim = M * K + N * K
-    U = torch.zeros((dim, Q_hist), dtype=dtype, device=device)
-    V = torch.zeros((dim, Q_hist), dtype=dtype, device=device)
-    UV_diff = torch.zeros((dim, Q_hist), dtype=dtype, device=device)
+    U = torch.zeros((dim, Q_hist), dtype=torch.float32, device=device)
+    V = torch.zeros((dim, Q_hist), dtype=torch.float32, device=device)
     P_qn = torch.empty_like(P)
     Q_qn = torch.empty_like(Q)
 
@@ -299,11 +299,11 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
         sqp_solve_p = torch.ops.sqp_kernel.sqp_solve_p_cuda
 
     # --- Initialize log-likelihood ---
-    ll_prev_iter = -float('inf')
+    ll_prev_iter = -float("inf")
     ll_best = -float("inf")
     wait = 0
-    P_best = torch.empty_like(P)
-    Q_best = torch.empty_like(Q)
+    P_best = P.clone()
+    Q_best = Q.clone()
 
     for it in range(1, max_iter + 1):
         it_start = time.time()
@@ -326,46 +326,52 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
         Xtz_p.neg_()
         P_next2 = sqp_solve_p(XtX_p, Xtz_p, P_next, M, K)
 
-        # --- ZAL QN acceleration ---
+        # --- ZAL QN acceleration (FP32 secants, single-LL fast-path, pre-proj damping) ---
         _flatten_PQ_gpu_inplace(P, Q, x_buf)
         _flatten_PQ_gpu_inplace(P_next, Q_next, x_next_buf)
         _flatten_PQ_gpu_inplace(P_next2, Q_next2, x_next2_buf)
 
         col = (it - 1) % Q_hist
-        torch.sub(x_next_buf, x_buf, out=U[:, col])
-        torch.sub(x_next2_buf, x_next_buf, out=V[:, col])
+        U[:, col].copy_((x_next_buf - x_buf).to(torch.float32))
+        V[:, col].copy_((x_next2_buf - x_next_buf).to(torch.float32))
 
         n_cols = min(it, Q_hist)
         U_sub = U[:, :n_cols]
         V_sub = V[:, :n_cols]
 
-        torch.sub(U_sub, V_sub, out=UV_diff[:, :n_cols])
-        LHS = U_sub.T @ UV_diff[:, :n_cols]
+        # Build tiny (n_cols x n_cols) Gram + RHS in float64 (float32 on MPS) to avoid cancellation when U ~ V
+        gram_dtype = torch.float64 if device.type != "mps" else torch.float32
+        U_d = U_sub.to(gram_dtype)
+        V_d = V_sub.to(gram_dtype)
+        LHS = (U_d.T @ (U_d - V_d)).cpu().numpy().astype(np.float64)
+        RHS = (U_d.T @ (x_buf - x_next_buf).to(gram_dtype)).cpu().numpy().astype(np.float64)
 
-        torch.sub(x_buf, x_next_buf, out=x_qn)
-        RHS = U_sub.T @ x_qn
-
+        trace = float(np.abs(np.diag(LHS)).sum())
+        ridge = max(1e-12 * (trace / n_cols), 1e-300)
+        LHS[np.diag_indices(n_cols)] += ridge
+        ok_qn = True
         try:
-            alpha = torch.linalg.solve(LHS, RHS)
-        except RuntimeError:
-            alpha = torch.linalg.lstsq(LHS, RHS).solution
-
-        # x_qn = x_next_buf - V_sub @ alpha
-        torch.matmul(V_sub, alpha, out=x_qn)
-        torch.sub(x_next_buf, x_qn, out=x_qn)
-
-        _unflatten_PQ_gpu(x_qn, P_qn, Q_qn, M, K)
+            alpha_np = np.linalg.solve(LHS, RHS)
+            if not np.all(np.isfinite(alpha_np)) or float(np.max(np.abs(alpha_np))) > 100.0:
+                ok_qn = False
+        except np.linalg.LinAlgError:
+            ok_qn = False
 
         ll_base = logl_calc(G, P_next2, Q_next2, M, N, chunk_size, threads_per_block)
-        for attempt in range(4):
-            _mapPQ_gpu(P_qn, Q_qn)
-            ll_qn = logl_calc(G, P_qn, Q_qn, M, N, chunk_size, threads_per_block)
-            accept_qn = ll_qn > ll_base
-            if accept_qn:
-                break
-            if attempt < 3:
-                P_qn.add_(P_next2).mul_(0.5)
-                Q_qn.add_(Q_next2).mul_(0.5)
+        accept_qn = False
+        if ok_qn:
+            alpha_d = torch.from_numpy(alpha_np).to(device=device, dtype=gram_dtype)
+            # Damped pre-projection step toward x_next2: x_qn(scale) = x_next2 + scale * ((x_next - V @ alpha) - x_next2)
+            torch.sub(x_next_buf, (V_d @ alpha_d).to(dtype), out=x_buf)
+            x_buf.sub_(x_next2_buf)
+            for scale in (1.0, 0.5, 0.25):
+                torch.add(x_next2_buf, x_buf, alpha=scale, out=x_qn)
+                _unflatten_PQ_gpu(x_qn, P_qn, Q_qn, M, K)
+                _mapPQ_gpu(P_qn, Q_qn)
+                ll_qn = logl_calc(G, P_qn, Q_qn, M, N, chunk_size, threads_per_block)
+                if ll_qn > ll_base:
+                    accept_qn = True
+                    break
 
         if accept_qn:
             P.copy_(P_qn)

@@ -7,7 +7,7 @@ import numpy as np
 from ..src.utils import ensure_packed
 
 from ..src.utils_c.cython import sqp, tools
-from ..src.utils_c.cython.br_qn import qn_extrapolate_ZAL, update_UV_ZAL
+from ..src.utils_c.cython.br_qn import qn_apply_ZAL, qn_extrapolate_ZAL, update_UV_ZAL
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
 log = logging.getLogger(__name__)
@@ -59,17 +59,17 @@ def allocate_zal_history_buffers(
     K: int,
     Q_hist: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Allocate ZAL Quasi-Newton history buffers (U, V) without altering Q_hist."""
+    """Allocate float32 ZAL Quasi-Newton history buffers (U, V) without altering Q_hist."""
     dim = (M + N) * K
     q_hist_eff = max(1, int(Q_hist))
     try:
-        U = np.zeros(dim * q_hist_eff, dtype=np.float64)
-        V = np.zeros(dim * q_hist_eff, dtype=np.float64)
+        U = np.zeros(dim * q_hist_eff, dtype=np.float32)
+        V = np.zeros(dim * q_hist_eff, dtype=np.float32)
         UtUmV_workspace = np.zeros(q_hist_eff * (q_hist_eff + 1), dtype=np.float64)
         coeff_workspace = np.zeros(q_hist_eff, dtype=np.float64)
         return U, V, UtUmV_workspace, coeff_workspace, q_hist_eff
     except MemoryError as exc:
-        req_mb = (2 * q_hist_eff * dim + q_hist_eff * (q_hist_eff + 2)) * 8 / (1024 ** 2)
+        req_mb = (2 * q_hist_eff * dim * 4 + q_hist_eff * (q_hist_eff + 2) * 8) / (1024 ** 2)
         raise MemoryError(
             f"Out of memory allocating BR-QN ZAL history buffers "
             f"(~{req_mb:.1f} MiB required for M={M}, N={N}, K={K}, Q_hist={q_hist_eff})."
@@ -158,7 +158,7 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
     )
 
     # 3. Initialize log-likelihood tracking
-    ll_prev_iter = -float('inf')
+    ll_prev_iter = -float("inf")
     ll_best = -float("inf")
     best_in_cur = False
     wait = 0
@@ -174,23 +174,28 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
         sqp.update_q_sqp(G, Q_next, Q_next2, P_next, None, None, v_kk, M, N, K, q_block)
         sqp.update_p_sqp(G, Q_next2, P_next, P_next2, M, N, K)
 
-        # --- ZAL QN acceleration (Zero-Copy) ---
+        # --- ZAL QN acceleration (pre-projection damped retries toward x_next2) ---
         update_UV_ZAL(U, V, x_buf, x_next_buf, x_next2_buf, it, Q_hist, dim)
 
         n_cols = min(it, Q_hist)
-        qn_extrapolate_ZAL(x_qn, x_next_buf, x_buf, U, V, n_cols, dim, UtUmV_workspace, coeff_workspace)
-
         ll_base = tools.loglikelihood_packed(G.ctypes.data, M, N, P_next2, Q_next2)
-        for attempt in range(4):
-            sqp.project_p_box(P_qn, M, K)
-            sqp.project_q_simplex(Q_qn, N, K)
-            ll_qn = tools.loglikelihood_packed(G.ctypes.data, M, N, P_qn, Q_qn)
-            accept_qn = ll_qn > ll_base
-            if accept_qn:
-                break
-            if attempt < 3:
-                PQ_qn += PQ_next2
-                PQ_qn *= 0.5
+        ok_qn = qn_extrapolate_ZAL(
+            x_qn, x_next_buf, x_buf, U, V, n_cols, dim, UtUmV_workspace, coeff_workspace
+        )
+        accept_qn = False
+        if ok_qn is not False:
+            for attempt, scale in enumerate((1.0, 0.5, 0.25)):
+                if attempt > 0:
+                    qn_apply_ZAL(x_qn, x_next_buf, x_next2_buf, V, n_cols, dim, coeff_workspace, scale)
+                sqp.project_p_box(P_qn, M, K)
+                sqp.project_q_simplex(Q_qn, N, K)
+                ll_qn = tools.loglikelihood_packed(G.ctypes.data, M, N, P_qn, Q_qn)
+                if ll_qn > ll_base:
+                    accept_qn = True
+                    break
+                if ok_qn is None:
+                    # Custom monkeypatched qn_extrapolate_ZAL did not populate coeff_workspace
+                    break
         ll_new = ll_qn if accept_qn else ll_base
 
         best_before = ll_best

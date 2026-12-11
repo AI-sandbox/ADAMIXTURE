@@ -1,7 +1,7 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, initializedcheck=False, cdivision=True
 from cython.parallel import parallel, prange
 cimport openmp
-from libc.math cimport fabs, fmax, fmin
+from libc.math cimport fabs, fmax, fmin, sqrt
 from libc.stdint cimport uint8_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memset
@@ -74,7 +74,8 @@ cpdef bint blas_has_dgemm():
     return adm_blas_has_dgemm() != 0
 
 
-cdef void sweep(double* matrix_a, int sz, int k, double* tmp, bint inverse) noexcept nogil:
+cdef void sweep_upper(double* matrix_a, int sz, int k, double* tmp, bint inverse) noexcept nogil:
+    """In-place upper-triangular Jennrich-Sampson sweep on symmetric (sz x sz) tableau."""
     cdef:
         double piv = matrix_a[k * sz + k]
         double p, pv
@@ -84,20 +85,187 @@ cdef void sweep(double* matrix_a, int sz, int k, double* tmp, bint inverse) noex
         return
 
     p = 1.0 / piv
-    for i in range(sz):
-        tmp[i] = matrix_a[k * sz + i]
+    for i in range(k):
+        tmp[i] = matrix_a[i * sz + k]
         matrix_a[i * sz + k] = 0.0
-        matrix_a[k * sz + i] = 0.0
-
-    if inverse:
-        tmp[k] = 1.0
-    else:
-        tmp[k] = -1.0
+    tmp[k] = 1.0 if inverse else -1.0
+    matrix_a[k * sz + k] = 0.0
+    for j in range(k + 1, sz):
+        tmp[j] = matrix_a[k * sz + j]
+        matrix_a[k * sz + j] = 0.0
 
     for i in range(sz):
         pv = p * tmp[i]
-        for j in range(sz):
+        for j in range(i, sz):
             matrix_a[i * sz + j] -= pv * tmp[j]
+
+
+cdef int qp_box_bpp(double* delta, const double* hp, const double* gr, const double* par,
+                    int K, double* L, double* invd, double* rhs) noexcept nogil:
+    """
+    Block Principal Pivoting (BPP) with lower-triangular Cholesky for box-constrained QP:
+        min_delta  0.5 * delta^T H delta - gr^T delta   s.t.  -par[k] <= delta[k] <= 1 - par[k]
+    Reads H directly from packed upper-triangular `hp`. Returns 1 on KKT convergence,
+    or 0 if H is not numerically positive definite (caller falls back to sweep + ridge).
+    """
+    cdef:
+        int row_off_stack[64]
+        int free_stack[64]
+        signed char state_stack[64]
+        signed char flip_stack[64]
+        int* row_off = &row_off_stack[0]
+        int* free_idx = &free_stack[0]
+        signed char* state = &state_stack[0]
+        signed char* flip = &flip_stack[0]
+        int i, j, a, b, c, ia, ib, nf, off, it, max_it
+        int n_infeas, n_infeas_best, stall, last_infeas
+        double s, d_orig, lk, uk, yk
+        double tol_b = 1e-12
+        double tol_y = 1e-12
+        bint heap = (K > 64)
+
+    if heap:
+        row_off = <int*>malloc(<size_t>K * sizeof(int))
+        free_idx = <int*>malloc(<size_t>K * sizeof(int))
+        state = <signed char*>malloc(<size_t>K * sizeof(signed char))
+        flip = <signed char*>malloc(<size_t>K * sizeof(signed char))
+        if row_off == NULL or free_idx == NULL or state == NULL or flip == NULL:
+            free(row_off)
+            free(free_idx)
+            free(state)
+            free(flip)
+            return 0
+
+    off = 0
+    for i in range(K):
+        row_off[i] = off
+        off += K - i
+        state[i] = 0
+        delta[i] = 0.0
+
+    max_it = 2 * K + 10
+    n_infeas_best = K + 1
+    stall = 0
+
+    for it in range(max_it):
+        nf = 0
+        for i in range(K):
+            if state[i] == 0:
+                free_idx[nf] = i
+                nf += 1
+
+        if nf > 0:
+            for a in range(nf):
+                ia = free_idx[a]
+                s = gr[ia]
+                for j in range(K):
+                    if state[j] != 0:
+                        if ia <= j:
+                            s -= hp[row_off[ia] + (j - ia)] * delta[j]
+                        else:
+                            s -= hp[row_off[j] + (ia - j)] * delta[j]
+                rhs[a] = s
+
+                for b in range(a):
+                    ib = free_idx[b]
+                    s = hp[row_off[ib] + (ia - ib)]
+                    for c in range(b):
+                        s -= L[a * nf + c] * L[b * nf + c]
+                    L[a * nf + b] = s * invd[b]
+
+                d_orig = hp[row_off[ia]]
+                s = d_orig
+                for c in range(a):
+                    s -= L[a * nf + c] * L[a * nf + c]
+                if d_orig <= 0.0 or s <= d_orig * 1e-10:
+                    if heap:
+                        free(row_off)
+                        free(free_idx)
+                        free(state)
+                        free(flip)
+                    return 0
+                L[a * nf + a] = sqrt(s)
+                invd[a] = 1.0 / L[a * nf + a]
+
+            for a in range(nf):
+                s = rhs[a]
+                for b in range(a):
+                    s -= L[a * nf + b] * rhs[b]
+                rhs[a] = s * invd[a]
+
+            for a in range(nf - 1, -1, -1):
+                s = rhs[a]
+                for b in range(a + 1, nf):
+                    s -= L[b * nf + a] * rhs[b]
+                rhs[a] = s * invd[a]
+                delta[free_idx[a]] = rhs[a]
+
+        n_infeas = 0
+        last_infeas = -1
+        for i in range(K):
+            flip[i] = state[i]
+            if state[i] == 0:
+                lk = -par[i]
+                uk = 1.0 - par[i]
+                if delta[i] < lk - tol_b:
+                    flip[i] = -1
+                    n_infeas += 1
+                    last_infeas = i
+                elif delta[i] > uk + tol_b:
+                    flip[i] = 1
+                    n_infeas += 1
+                    last_infeas = i
+            else:
+                yk = -gr[i]
+                for j in range(K):
+                    if i <= j:
+                        yk += hp[row_off[i] + (j - i)] * delta[j]
+                    else:
+                        yk += hp[row_off[j] + (i - j)] * delta[j]
+                if state[i] == -1 and yk < -tol_y:
+                    flip[i] = 0
+                    n_infeas += 1
+                    last_infeas = i
+                elif state[i] == 1 and yk > tol_y:
+                    flip[i] = 0
+                    n_infeas += 1
+                    last_infeas = i
+
+        if n_infeas == 0:
+            if heap:
+                free(row_off)
+                free(free_idx)
+                free(state)
+                free(flip)
+            return 1
+
+        if n_infeas < n_infeas_best:
+            n_infeas_best = n_infeas
+            stall = 0
+        else:
+            stall += 1
+
+        if stall <= 2:
+            for i in range(K):
+                if flip[i] != state[i]:
+                    state[i] = flip[i]
+                    if state[i] == -1:
+                        delta[i] = -par[i]
+                    elif state[i] == 1:
+                        delta[i] = 1.0 - par[i]
+        else:
+            state[last_infeas] = flip[last_infeas]
+            if state[last_infeas] == -1:
+                delta[last_infeas] = -par[last_infeas]
+            elif state[last_infeas] == 1:
+                delta[last_infeas] = 1.0 - par[last_infeas]
+
+    if heap:
+        free(row_off)
+        free(free_idx)
+        free(state)
+        free(flip)
+    return 0
 
 
 cdef int quadratic_program_local(double* delta, double* tableau, const double* par,
@@ -108,7 +276,7 @@ cdef int quadratic_program_local(double* delta, double* tableau, const double* p
         int i, iteration
         double small = 1e-5
         double tol = 1e-8
-        double a, ai, ui, temp
+        double a, ai, ui
         bint cycle_main_loop, critical, violation
 
     for i in range(p):
@@ -121,7 +289,7 @@ cdef int quadratic_program_local(double* delta, double* tableau, const double* p
         if d[i] <= 0.0 or tableau[i * sz + i] < d[i] * tol:
             return 0
         else:
-            sweep(tableau, sz, i, tmp, False)
+            sweep_upper(tableau, sz, i, tmp, False)
 
     for i in range(p):
         swept[i] = 1
@@ -130,34 +298,33 @@ cdef int quadratic_program_local(double* delta, double* tableau, const double* p
         if tableau[i * sz + i] >= 0.0:
             return 0
         else:
-            sweep(tableau, sz, i, tmp, False)
+            sweep_upper(tableau, sz, i, tmp, False)
 
     for iteration in range(1, 1002):
         a = 1.0
         for i in range(p):
             if swept[i]:
                 ui = tableau[i * sz + (sz - 1)]
-                if ui > 0.0:
+                if ui > 1e-10:
                     ai = 1.0 - par[i] - delta[i]
-                else:
-                    ai = 0.0 - par[i] - delta[i]
-                if fabs(ui) > 1e-10:
-                    temp = ai / ui
-                    if temp < a:
-                        a = temp
+                    if ai < a * ui:
+                        a = ai / ui
+                elif ui < -1e-10:
+                    ai = -par[i] - delta[i]
+                    if ai > a * ui:
+                        a = ai / ui
 
         for i in range(p):
             if swept[i]:
                 ui = tableau[i * sz + (sz - 1)]
                 delta[i] = delta[i] + a * ui
                 tableau[i * sz + (sz - 1)] = (1.0 - a) * ui
-                tableau[(sz - 1) * sz + i] = tableau[i * sz + (sz - 1)]
 
         cycle_main_loop = False
         for i in range(p):
             critical = (0.0 >= par[i] + delta[i] - small) or (1.0 <= par[i] + delta[i] + small)
             if swept[i] and (fabs(tableau[i * sz + i]) > 1e-10) and critical:
-                sweep(tableau, sz, i, tmp, True)
+                sweep_upper(tableau, sz, i, tmp, True)
                 swept[i] = 0
                 cycle_main_loop = True
                 break
@@ -169,7 +336,7 @@ cdef int quadratic_program_local(double* delta, double* tableau, const double* p
             ui = tableau[i * sz + (sz - 1)]
             violation = (ui > 0.0 and 0.0 >= par[i] + delta[i] - small) or (ui < 0.0 and 1.0 <= par[i] + delta[i] + small)
             if (not swept[i]) and violation:
-                sweep(tableau, sz, i, tmp, False)
+                sweep_upper(tableau, sz, i, tmp, False)
                 swept[i] = 1
                 cycle_main_loop = True
                 break
@@ -184,13 +351,11 @@ cdef int quadratic_program_local(double* delta, double* tableau, const double* p
 
 cdef void create_tableau_simplex_local(double* tableau, const double* matrix_q, const double* r,
                                        const double* x, const double* v_kk, int K,
-                                       double* tmp_k, double* tmp_k2) noexcept nogil:
+                                       double* tmp_k, double* tmp_k2, double ridge) noexcept nogil:
     cdef:
         int sz = K + 2
         int i, j
         double mu, norm1, sum_x
-
-    memset(tableau, 0, <size_t>sz * sz * sizeof(double))
 
     for i in range(K):
         tmp_k[i] = 0.0
@@ -212,14 +377,11 @@ cdef void create_tableau_simplex_local(double* tableau, const double* matrix_q, 
         mu = 0.0
 
     for i in range(K):
-        for j in range(K):
+        for j in range(i, K):
             tableau[i * sz + j] = matrix_q[i * K + j] + mu
-
-    for i in range(K):
+        tableau[i * sz + i] += ridge
         tableau[i * sz + K] = 1.0
-        tableau[K * sz + i] = 1.0
         tableau[i * sz + (K + 1)] = r[i]
-        tableau[(K + 1) * sz + i] = r[i]
 
     tableau[K * sz + K] = 0.0
 
@@ -228,8 +390,78 @@ cdef void create_tableau_simplex_local(double* tableau, const double* matrix_q, 
         sum_x += x[i]
 
     tableau[K * sz + (K + 1)] = 1.0 - sum_x
-    tableau[(K + 1) * sz + K] = 1.0 - sum_x
     tableau[(K + 1) * sz + (K + 1)] = 0.0
+
+
+cdef void solve_q_simplex_qp(double* delta, double* tableau, const double* matrix_q, const double* r,
+                             const double* x, const double* v_kk, int K,
+                             double* d_buf, double* tmp_buf, uint8_t* swept_ws,
+                             double* tmp_k, double* tmp_k2) noexcept nogil:
+    cdef:
+        int i, tr
+        double mean_diag, ridge
+        double taus[3]
+
+    create_tableau_simplex_local(tableau, matrix_q, r, x, v_kk, K, tmp_k, tmp_k2, 0.0)
+    if quadratic_program_local(delta, tableau, x, K, 1, d_buf, tmp_buf, swept_ws) != 0:
+        return
+
+    # Adaptive diagonal ridge fallback for singular/ill-conditioned Hessians
+    mean_diag = 0.0
+    for i in range(K):
+        mean_diag += fabs(matrix_q[i * K + i])
+    mean_diag /= K
+    if mean_diag <= 0.0:
+        return
+    taus[0] = 1e-6
+    taus[1] = 1e-4
+    taus[2] = 1e-2
+    for tr in range(3):
+        ridge = taus[tr] * mean_diag
+        create_tableau_simplex_local(tableau, matrix_q, r, x, v_kk, K, tmp_k, tmp_k2, ridge)
+        if quadratic_program_local(delta, tableau, x, K, 1, d_buf, tmp_buf, swept_ws) != 0:
+            return
+
+
+cdef void solve_p_box_qp(double* delta, const double* hp, const double* gr, const double* pj,
+                         int K, double* tableau, double* d_buf, double* tmp_buf,
+                         uint8_t* swept_ws) noexcept nogil:
+    """Solves P-side box QP via BPP Cholesky fast-path with upper-tri sweep + ridge fallback."""
+    cdef:
+        int sz = K + 1
+        int k, k2, pr, tr
+        double mean_diag, ridge
+        double taus[4]
+
+    if qp_box_bpp(delta, hp, gr, pj, K, tableau, d_buf, tmp_buf):
+        return
+
+    # Fallback: upper-triangular sweep with optional adaptive diagonal ridge
+    mean_diag = 0.0
+    pr = 0
+    for k in range(K):
+        mean_diag += fabs(hp[pr])
+        pr += K - k
+    mean_diag /= K
+
+    taus[0] = 0.0
+    taus[1] = 1e-6
+    taus[2] = 1e-4
+    taus[3] = 1e-2
+    for tr in range(4):
+        if tr > 0 and mean_diag <= 0.0:
+            break
+        ridge = taus[tr] * mean_diag
+        pr = 0
+        for k in range(K):
+            tableau[k * sz + K] = gr[k]
+            for k2 in range(k, K):
+                tableau[k * sz + k2] = hp[pr]
+                pr += 1
+            tableau[k * sz + k] += ridge
+        tableau[K * sz + K] = 0.0
+        if quadratic_program_local(delta, tableau, pj, K, 0, d_buf, tmp_buf, swept_ws) != 0:
+            return
 
 
 cdef void project_q_simplex_row_idx(double* b, int n, double pseudocount, int* idx) noexcept nogil:
@@ -381,9 +613,8 @@ cdef int _run_q_sqp_fast(const uint8_t* G, const double* Q, double* Q_next, cons
                     for li in range(nbb):
                         qi = Q + <size_t>(ib + li) * K
                         q_out = Q_next + <size_t>(ib + li) * K
-                        create_tableau_simplex_local(tableau, xtx + <size_t>li * K * K, xtz + <size_t>li * K,
-                                                     qi, v_kk, K, tmp_k, tmp_k2)
-                        quadratic_program_local(delta, tableau, qi, K, 1, d_buf, tmp_buf, swept_ws)
+                        solve_q_simplex_qp(delta, tableau, xtx + <size_t>li * K * K, xtz + <size_t>li * K,
+                                           qi, v_kk, K, d_buf, tmp_buf, swept_ws, tmp_k, tmp_k2)
                         for k in range(K):
                             q_out[k] = qi[k] + delta[k]
                         project_q_simplex_row_idx(q_out, K, 1e-5, idx_ws)
@@ -466,17 +697,7 @@ cdef int _update_p_sqp_fast(const uint8_t* G, const double* Q, const double* P, 
                     gr = gp + <size_t>r * K
                     pj = P + (j0 + r) * K
                     p_out = P_next + (j0 + r) * K
-                    pr = 0
-                    for k in range(K):
-                        tableau[k * sz + K] = gr[k]
-                        tableau[K * sz + k] = gr[k]
-                        for k2 in range(k, K):
-                            v = hp[pr]
-                            tableau[k * sz + k2] = v
-                            tableau[k2 * sz + k] = v
-                            pr = pr + 1
-                    tableau[K * sz + K] = 0.0
-                    quadratic_program_local(delta, tableau, pj, K, 0, d_buf, tmp_buf, swept_ws)
+                    solve_p_box_qp(delta, hp, gr, pj, K, tableau, d_buf, tmp_buf, swept_ws)
                     for k in range(K):
                         p_out[k] = pj[k] + delta[k]
                     project_p_box_row(p_out, K, 1e-5)
@@ -701,8 +922,7 @@ cdef void _grad_hess_q_tile(const uint8_t* G, const double* Q, const double* P,
         if Q_next != NULL:
             qi = Q + <size_t>(ib + li) * K
             q_out = Q_next + <size_t>(ib + li) * K
-            create_tableau_simplex_local(tableau, xtx, xtz, qi, v_kk, K, tmp_k, tmp_k2)
-            quadratic_program_local(delta, tableau, qi, K, 1, d_buf, tmp_buf, swept_ws)
+            solve_q_simplex_qp(delta, tableau, xtx, xtz, qi, v_kk, K, d_buf, tmp_buf, swept_ws, tmp_k, tmp_k2)
             for k in range(K):
                 q_out[k] = qi[k] + delta[k]
             project_q_simplex_row_idx(q_out, K, 1e-5, idx_ws)
@@ -883,17 +1103,7 @@ cdef void _update_p_tile(const uint8_t* G, const double* Q, const double* Qt, co
         gp = g_p_tile + <size_t>r * K
         pj = P + <size_t>(j0 + r) * K
         p_out = P_next + <size_t>(j0 + r) * K
-        pr = 0
-        for k in range(K):
-            tableau[k * sz + K] = gp[k]
-            tableau[K * sz + k] = gp[k]
-            for k2 in range(k, K):
-                v = hp[pr]
-                tableau[k * sz + k2] = v
-                tableau[k2 * sz + k] = v
-                pr += 1
-        tableau[K * sz + K] = 0.0
-        quadratic_program_local(delta, tableau, pj, K, 0, d_buf, tmp_buf, swept_ws)
+        solve_p_box_qp(delta, hp, gp, pj, K, tableau, d_buf, tmp_buf, swept_ws)
         for k in range(K):
             p_out[k] = pj[k] + delta[k]
         project_p_box_row(p_out, K, 1e-5)

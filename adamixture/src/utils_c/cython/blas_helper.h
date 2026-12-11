@@ -98,11 +98,17 @@ typedef void (*_adm_dgemm32_fn)(int, int, int, int, int, int,
                                 double*, int);
 typedef int (*_adm_ob_get_threads_fn)(void);
 typedef void (*_adm_ob_set_threads_fn)(int);
+typedef int (*_adm_mkl_set_local_fn)(int);
 
 static _adm_dgemm64_fn _adm_dgemm64 = NULL;
 static _adm_dgemm32_fn _adm_dgemm32 = NULL;
 static _adm_ob_get_threads_fn _adm_ob_get = NULL;
 static _adm_ob_set_threads_fn _adm_ob_set = NULL;
+static _adm_mkl_set_local_fn _adm_mkl_set_local = NULL;
+static _adm_ob_get_threads_fn _adm_mkl_get = NULL;
+static _adm_ob_set_threads_fn _adm_mkl_set = NULL;
+static _adm_ob_get_threads_fn _adm_flexi_get = NULL;
+static _adm_ob_set_threads_fn _adm_flexi_set = NULL;
 static int _adm_blas_init = 0;
 #endif
 
@@ -137,6 +143,21 @@ static inline void _adm_try_handle(void* h) {
     if (!_adm_ob_set) {
         _adm_ob_set = (_adm_ob_set_threads_fn)dlsym(h, "openblas_set_num_threads");
     }
+    if (!_adm_mkl_set_local) {
+        _adm_mkl_set_local = (_adm_mkl_set_local_fn)dlsym(h, "MKL_Set_Num_Threads_Local");
+    }
+    if (!_adm_mkl_get) {
+        _adm_mkl_get = (_adm_ob_get_threads_fn)dlsym(h, "MKL_Get_Max_Threads");
+    }
+    if (!_adm_mkl_set) {
+        _adm_mkl_set = (_adm_ob_set_threads_fn)dlsym(h, "MKL_Set_Num_Threads");
+    }
+    if (!_adm_flexi_get) {
+        _adm_flexi_get = (_adm_ob_get_threads_fn)dlsym(h, "flexiblas_get_num_threads");
+    }
+    if (!_adm_flexi_set) {
+        _adm_flexi_set = (_adm_ob_set_threads_fn)dlsym(h, "flexiblas_set_num_threads");
+    }
 }
 
 static int _adm_find_blas_cb(struct dl_phdr_info* info, size_t size, void* data) {
@@ -144,7 +165,7 @@ static int _adm_find_blas_cb(struct dl_phdr_info* info, size_t size, void* data)
     (void)data;
     const char* name = info->dlpi_name;
     if (!name || !name[0]) return 0;
-    if (!strstr(name, "openblas") && !strstr(name, "blas") && !strstr(name, "mkl")) {
+    if (!strstr(name, "openblas") && !strstr(name, "blas") && !strstr(name, "mkl") && !strstr(name, "flexi")) {
         return 0;
     }
     void* h = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
@@ -202,6 +223,15 @@ static inline void _adm_try_win_module(HMODULE h) {
     if (!_adm_ob_set) {
         _adm_ob_set = (_adm_ob_set_threads_fn)(void*)GetProcAddress(h, "openblas_set_num_threads");
     }
+    if (!_adm_mkl_set_local) {
+        _adm_mkl_set_local = (_adm_mkl_set_local_fn)(void*)GetProcAddress(h, "MKL_Set_Num_Threads_Local");
+    }
+    if (!_adm_mkl_get) {
+        _adm_mkl_get = (_adm_ob_get_threads_fn)(void*)GetProcAddress(h, "MKL_Get_Max_Threads");
+    }
+    if (!_adm_mkl_set) {
+        _adm_mkl_set = (_adm_ob_set_threads_fn)(void*)GetProcAddress(h, "MKL_Set_Num_Threads");
+    }
 }
 
 static inline void _adm_init_blas_syms(void) {
@@ -231,16 +261,42 @@ static inline int adm_blas_has_dgemm(void) {
 
 static inline int adm_blas_begin_single_thread(void) {
     _adm_init_blas_syms();
-    int prev = _adm_ob_get ? _adm_ob_get() : -1;
     if (_adm_ob_set) {
+        int prev = _adm_ob_get ? _adm_ob_get() : -1;
         _adm_ob_set(1);
+        return prev;
     }
-    return prev;
+    if (_adm_mkl_set_local) {
+        return _adm_mkl_set_local(1);
+    }
+    if (_adm_mkl_set) {
+        int prev = _adm_mkl_get ? _adm_mkl_get() : -1;
+        _adm_mkl_set(1);
+        return prev;
+    }
+    if (_adm_flexi_set) {
+        int prev = _adm_flexi_get ? _adm_flexi_get() : -1;
+        _adm_flexi_set(1);
+        return prev;
+    }
+    return -1;
 }
 
 static inline void adm_blas_end_single_thread(int prev) {
-    if (prev > 0 && _adm_ob_set) {
-        _adm_ob_set(prev);
+    if (_adm_ob_set) {
+        if (prev > 0) _adm_ob_set(prev);
+        return;
+    }
+    if (_adm_mkl_set_local) {
+        if (prev >= 0) _adm_mkl_set_local(prev);
+        return;
+    }
+    if (_adm_mkl_set) {
+        if (prev > 0) _adm_mkl_set(prev);
+        return;
+    }
+    if (_adm_flexi_set) {
+        if (prev > 0) _adm_flexi_set(prev);
     }
 }
 #else
