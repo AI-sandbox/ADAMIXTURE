@@ -223,6 +223,7 @@ Key arguments:
 | `--tol` | `0.1` | BR-QN convergence tolerance on the log-likelihood change. Adam-EM uses `--tol_adam` (default `0.1`). |
 | `--max_iter` | `10000` | Maximum solver iterations (BR-QN or Adam-EM). |
 | `--patience` | `3` | Iterations without log-likelihood improvement before stopping. |
+| `--tail_jump` | `1e-8` | BR-QN: once an iteration changes the log-likelihood by less than this fraction of it, also try slow-mode jumps and keep them only when they raise the log-likelihood. This shortens the slow tail at large K. `0` disables them. |
 | `-t` | `1` | Number of CPU threads. |
 | `-s` | `42` | Random seed. |
 | `--device` | `cpu` | Device to use: `cpu`, `gpu`, or `mps`. |

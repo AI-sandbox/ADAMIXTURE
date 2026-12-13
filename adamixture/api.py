@@ -9,7 +9,7 @@ import numpy as np
 from .entry import _fix_macos_libomp
 from .model.br_qn import q_hessian_block_size
 from .src import utils
-from .src.adamixture import initialize_k, setup, train_k
+from .src.adamixture import DEFAULT_TAIL_JUMP, initialize_k, setup, train_k
 from .src.cv import run_cross_validation
 
 
@@ -85,6 +85,7 @@ def run(
     beta_als = float(extra_kwargs.get("beta_als", 0.8))
     init = str(extra_kwargs.get("init", extra_kwargs.get("init_original", "svd")))
     als_starts = int(extra_kwargs.get("als_starts", 3))
+    tail_jump = float(extra_kwargs.get("tail_jump", DEFAULT_TAIL_JUMP))
     n_inits = int(extra_kwargs.get("n_inits", 1))
     power = int(extra_kwargs.get("power", 5))
     tol_svd = float(extra_kwargs.get("tol_svd", 1e-1))
@@ -204,6 +205,7 @@ def run(
             q_block=q_block,
             beta_als=beta_als,
             als_starts=als_starts,
+            tail_jump=tail_jump,
         )
 
         P_np = P.cpu().numpy() if hasattr(P, "cpu") else np.asarray(P)

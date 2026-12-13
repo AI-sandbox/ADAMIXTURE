@@ -18,6 +18,12 @@ from .utils_c import em, tools
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
 log = logging.getLogger(__name__)
 
+# BR-QN tail jumps switch on once an iteration changes the log-likelihood by less than this
+# fraction of it. From then on each iteration also tries a slow-mode jump (as in sqpjump) and
+# keeps it only if it raises the log-likelihood. This shortens the slow tail that dominates
+# run time when K exceeds the structure in the data. 0 disables the jumps.
+DEFAULT_TAIL_JUMP = 1e-8
+
 def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
           tol_svd: float, chunk_size: int, device: str | Any, original: bool = False,
           init_original: str = 'random', q_hist: int = 3, compute_svd: bool = True,
@@ -321,7 +327,8 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
         q_block: int | None = None,
         beta_als: float = 0.8,
         als_starts: int = 3,
-        solver: str = "brqn") -> "tuple[np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor]":
+        solver: str = "brqn",
+        tail_jump: float = DEFAULT_TAIL_JUMP) -> "tuple[np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor]":
     """
     Description:
     Trains ADAMIXTURE for a single K value, using pre-computed SVD results.
@@ -366,6 +373,9 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
         als_starts (int): ALS starts on the shared SVD; the best one is kept.
         solver (str): Accelerator for the original algorithm: "brqn" (ZAL quasi-Newton) or
             "sqpjump" (adaptive slow-mode jumps).
+        tail_jump (float): With "brqn", once an iteration changes the log-likelihood by less
+            than this fraction of it, later iterations also try a slow-mode jump and keep it
+            only when it raises the log-likelihood. 0 disables the tail jumps.
 
     Returns:
         tuple: (P, Q) — numpy arrays on CPU, GPU tensors on CUDA/MPS.
@@ -403,7 +413,7 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
         elif original:
             log.info("    SQP + ZAL QN running on CPU...\n")
             P, Q = optimize_original(G, P, Q, max_iter, K, M, N, rtol, Q_hist, patience,
-                                     q_block=q_block)
+                                     q_block=q_block, jump_rtol=tail_jump)
         else:
             log.info("    Adam-EM running on CPU...\n")
             P, Q = optimize_parameters(G, P, Q, lr, beta1, beta2, reg_adam, max_iter,
@@ -419,7 +429,8 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
             from ..model.br_qn_gpu import optimize_original_gpu
             log.info(f"    SQP + ZAL QN running on GPU ({device_obj})...\n")
             P, Q = optimize_original_gpu(G, P, Q, max_iter, K, M, N, rtol, Q_hist,
-                                         patience, dev_target, chunk_size, threads_per_block)
+                                         patience, dev_target, chunk_size, threads_per_block,
+                                         jump_rtol=tail_jump)
         else:
             from ..model.em_adam_gpu import optimize_parameters_gpu
             log.info(f"    Adam-EM running on GPU ({device_obj})...\n")

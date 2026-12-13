@@ -74,6 +74,16 @@ def _use_fused(G: torch.Tensor, P: torch.Tensor, M: int) -> bool:
 ZAL_SLICE_BYTES = 48 << 20
 
 
+# Tail jumps: step-size adaptation (same defaults as the sqpjump solver) and the back-off cap on
+# iterations skipped after consecutive rejected jumps.
+JUMP_RHO_MAX = 0.995
+JUMP_GROW = 1.25
+JUMP_SHRINK = 0.5
+JUMP_KAPPA_MAX = 1.0
+JUMP_KAPPA_MIN = 0.05
+JUMP_SKIP_MAX = 7
+
+
 def _zal_slice_rows(n_cols: int) -> int:
     return max(4096, ZAL_SLICE_BYTES // (3 * 8 * max(1, n_cols)))
 
@@ -245,7 +255,8 @@ def compute_grad_hess_P_gpu(G: torch.Tensor, Q: torch.Tensor, P: torch.Tensor,
 def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, max_iter: int,
                                 K: int, M: int, N: int, tol: float, Q_hist: int,
                                 patience: int, device: torch.device, chunk_size: int,
-                                threads_per_block: int) -> tuple[torch.Tensor, torch.Tensor]:
+                                threads_per_block: int,
+                                jump_rtol: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Description:
     Optimizes the P and Q matrices using the original ADMIXTURE algorithm on GPU:
@@ -265,6 +276,10 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
         device (torch.device): Computation device.
         chunk_size (int): Size of chunks to process at once.
         threads_per_block (int): Threads per block for GPU kernels.
+        jump_rtol (float): If > 0, once an iteration changes the log-likelihood by less than
+            this fraction of it (the slow tail), later iterations also try a slow-mode jump
+            along their latest secant and keep it only when it raises the log-likelihood.
+            0 disables the tail jumps.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: Optimized (P, Q) tensors.
@@ -313,6 +328,12 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
     wait = 0
     P_best = P.clone()
     Q_best = Q.clone()
+
+    # Slow-mode tail jumps (as in sqp_jump_gpu.py): enabled once an iteration gains less than
+    # jump_rtol * |LL|; kappa adapts like sqpjump's jump multiplier.
+    in_tail = False
+    kappa = 1.0
+    skip = streak = n_tried = n_acc = 0
 
     for it in range(1, max_iter + 1):
         it_start = time.time()
@@ -405,6 +426,38 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
             Q.copy_(Q_next2)
             ll_new = ll_base
 
+        if in_tail and skip > 0:
+            skip -= 1
+        elif in_tail:
+            # Extra candidate in the slow tail: extrapolate the double sweep along its
+            # slowest mode, y = x2 + kappa * rho_c / (1 - rho_c) * v with rho = <u, v> / <u, u>
+            # from this iteration's secant pair; keep it only if it beats the chosen point.
+            n_tried += 1
+            # Dot products in gram_dtype: float64, or float32 on MPS (no float64 support).
+            u_c, v_c = U[:, col].to(gram_dtype), V[:, col]
+            uu = float(torch.dot(u_c, u_c))
+            if uu > 0.0:
+                rho = float(torch.dot(u_c, v_c.to(gram_dtype))) / uu
+                rho_c = min(max(rho, -JUMP_RHO_MAX), JUMP_RHO_MAX)
+                step = kappa * rho_c / (1.0 - rho_c)
+                torch.add(x_next2_buf, v_c.to(dtype), alpha=step, out=x_qn)
+                _unflatten_PQ_gpu(x_qn, P_qn, Q_qn, M, K)
+                _mapPQ_gpu(P_qn, Q_qn)
+                ll_y = logl_calc(G, P_qn, Q_qn, M, N, chunk_size, threads_per_block)
+                if ll_y > ll_new:
+                    P.copy_(P_qn)
+                    Q.copy_(Q_qn)
+                    ll_new = ll_y
+                    kappa = min(kappa * JUMP_GROW, JUMP_KAPPA_MAX)
+                    n_acc += 1
+                    streak = 0
+                else:
+                    kappa = max(kappa * JUMP_SHRINK, JUMP_KAPPA_MIN)
+                    # Back off after consecutive misses: skip 1, 3, 7, ... iterations
+                    # (capped at JUMP_SKIP_MAX) so rejected jumps cost little LL work.
+                    streak += 1
+                    skip = min((1 << streak) - 1, JUMP_SKIP_MAX)
+
         best_before = ll_best
         if ll_new > ll_best:
             ll_best = ll_new
@@ -428,9 +481,13 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
         if wait >= patience:
             log.info(f"    Converged at iteration {it} after {wait} iterations without improvement.")
             break
+        if jump_rtol > 0.0 and not in_tail and abs(diff) < jump_rtol * abs(ll_new):
+            in_tail = True
 
         ll_prev_iter = ll_new
 
+    if n_tried:
+        log.debug(f"    Tail jumps: {n_acc} accepted of {n_tried} tried.")
     log.info(f"\n    Final log-likelihood: {ll_best:.1f}")
     return P_best, Q_best
 
@@ -438,9 +495,11 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
 def optimize_original_gpu(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, max_iter: int,
                           K: int, M: int, N: int, tol: float, Q_hist: int,
                           patience: int, device: torch.device, chunk_size: int,
-                          threads_per_block: int) -> tuple[torch.Tensor, torch.Tensor]:
+                          threads_per_block: int,
+                          jump_rtol: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Run the BR-QN GPU optimizer, retrying the full optimizer with smaller chunks on CUDA OOM.
+    `jump_rtol`: see _optimize_original_gpu_once.
     """
     current_chunk_size = chunk_size
     P_attempt = torch.empty_like(P)
@@ -454,7 +513,7 @@ def optimize_original_gpu(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, max
                 log.warning(f"    Retrying SQP + ZAL QN with chunk_size={current_chunk_size}.")
             return _optimize_original_gpu_once(
                 G, P_attempt, Q_attempt, max_iter, K, M, N, tol, Q_hist, patience,
-                device, current_chunk_size, threads_per_block
+                device, current_chunk_size, threads_per_block, jump_rtol
             )
         except RuntimeError as exc:
             if not utils.is_gpu_oom(exc) or current_chunk_size <= utils.MIN_GPU_CHUNK_SIZE:

@@ -78,6 +78,10 @@ def build_parser(show_adam: bool = False) -> configargparse.ArgumentParser:
     optim.add_argument('--tol', type=float, default=0.1, help='BR-QN convergence tolerance on the log-likelihood change (default: 0.1).')
     optim.add_argument('--patience', type=int, default=3, help='Iterations without log-likelihood improvement before stopping; with adamem, checks before decaying the learning rate (default: 3).')
     optim.add_argument('--Q_hist', type=int, default=3, help=argparse.SUPPRESS)
+    optim.add_argument('--tail_jump', type=float, default=1e-8,
+                       help='brqn: once an iteration changes the log-likelihood by less than this fraction of it, '
+                            'also try slow-mode jumps and keep them only when they raise the log-likelihood; '
+                            '0 disables them (default: 1e-8).')
 
     init = parser.add_argument_group('initialization (SVD + ALS)')
     init.add_argument('--init', choices=['random', 'svd'], default='svd', help='Initialization method: SVD+ALS (svd) or random EM priming (random) (default: svd).')
@@ -176,6 +180,8 @@ def parse_args(argv: list[str]) -> configargparse.Namespace:
         parser.error("--n_inits must be at least 1.")
     if args.Q_hist < 1:
         parser.error("--Q_hist must be at least 1.")
+    if not 0.0 <= args.tail_jump < 1.0:
+        parser.error("--tail_jump must be in [0, 1).")
     if args.chrom_mode == "autosomes" and not args.specific_chrom and args.autosomes < 1:
         parser.error("--autosomes must be at least 1.")
 

@@ -150,3 +150,113 @@ def test_qn_extrapolate_zal_deterministic_and_deep_history(q):
     for out in outs[1:]:
         np.testing.assert_array_equal(out, outs[0])
     np.testing.assert_allclose(outs[0], expected, rtol=1e-8, atol=1e-8)
+
+
+def _small_problem(seed=5, M=301, N=60, K_true=2):
+    rng = np.random.default_rng(seed)
+    true_p = rng.uniform(.05, .95, (M, K_true))
+    true_q = rng.dirichlet(np.ones(K_true) * 0.5, N)
+    G = rng.binomial(2, true_p @ true_q.T).astype(np.uint8)
+    return G, M, N
+
+
+
+
+def _start(M, N, K, seed=1):
+    rng = np.random.default_rng(seed)
+    return rng.uniform(.1, .9, (M, K)), rng.dirichlet(np.ones(K), N)
+
+
+def test_tail_jump_off_is_plain_brqn():
+    G, M, N = _small_problem()
+    K = 4
+    P0, Q0 = _start(M, N, K)
+    p_ref, q_ref = optimize_original(G, P0.copy(), Q0.copy(), 200, K, M, N, 0.1, 3, 3, verbose=False)
+    p, q = optimize_original(G, P0.copy(), Q0.copy(), 200, K, M, N, 0.1, 3, 3, verbose=False,
+                             jump_rtol=0.0)
+    np.testing.assert_array_equal(p, p_ref)
+    np.testing.assert_array_equal(q, q_ref)
+
+
+def test_tail_jump_tries_jumps_and_stays_feasible(monkeypatch):
+    import adamixture.model.br_qn as brqn
+    G, M, N = _small_problem()
+    K = 2
+    P0, Q0 = _start(M, N, K)
+    real = tools.loglikelihood_packed
+    calls = {"n": 0}
+
+    def counting(*args):
+        calls["n"] += 1
+        return real(*args)
+
+    monkeypatch.setattr(tools, "loglikelihood_packed", counting)
+    p_ref, q_ref = brqn.optimize_original(G, P0.copy(), Q0.copy(), 30, K, M, N, 0.0, 3, 30, verbose=False)
+    n_plain = calls["n"]
+    calls["n"] = 0
+    # jump_rtol=1 puts every iteration after the first in the tail.
+    p, q = brqn.optimize_original(G, P0.copy(), Q0.copy(), 30, K, M, N, 0.0, 3, 30, verbose=False,
+                                  jump_rtol=1.0)
+    assert calls["n"] > n_plain
+    assert np.all(p >= 0) and np.all(p <= 1)
+    np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-10)
+    assert np.all(q >= 0)
+    ll = tools.loglikelihood(G, p, q)
+    ll_ref = tools.loglikelihood(G, p_ref, q_ref)
+    assert ll > tools.loglikelihood(G, P0, Q0)
+    assert ll == pytest.approx(ll_ref, rel=1e-6)
+
+
+def test_tail_jump_backs_off_after_rejections(monkeypatch):
+    import adamixture.model.br_qn as brqn
+    G, M, N = _small_problem()
+    K = 2
+    P0, Q0 = _start(M, N, K)
+    real = tools.loglikelihood_packed
+    calls = {"n": 0}
+
+    def counting(*args):
+        calls["n"] += 1
+        return real(*args)
+
+    monkeypatch.setattr(tools, "loglikelihood_packed", counting)
+    # After the first jump, kappa is pinned to 0: every later candidate is y = x2, which never
+    # beats the chosen point, so both runs follow the same path and differ only in how many
+    # jump candidates they evaluate.
+    monkeypatch.setattr(brqn, "JUMP_KAPPA_MIN", 0.0)
+    monkeypatch.setattr(brqn, "JUMP_KAPPA_MAX", 0.0)
+
+    def n_evals(skip_max):
+        monkeypatch.setattr(brqn, "JUMP_SKIP_MAX", skip_max)
+        calls["n"] = 0
+        p, q = brqn.optimize_original(G, P0.copy(), Q0.copy(), 40, K, M, N, 0.0, 3, 40,
+                                      verbose=False, jump_rtol=1.0)
+        return calls["n"], p, q
+
+    n_every, p_every, q_every = n_evals(0)
+    n_backoff, p_backoff, q_backoff = n_evals(7)
+    assert n_backoff < n_every
+    np.testing.assert_array_equal(p_backoff, p_every)
+    np.testing.assert_array_equal(q_backoff, q_every)
+
+
+@pytest.mark.parametrize("tail_jump", [None, 0.0, 1e-3])
+def test_train_k_passes_tail_jump(monkeypatch, tail_jump):
+    import adamixture.src.adamixture as am
+    G, M, N = _small_problem()
+    K = 2
+    P0, Q0 = _start(M, N, K)
+    seen = {}
+    real = am.optimize_original
+
+    def spy(*args, **kw):
+        seen.update(kw)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(am, "optimize_original", spy)
+    extra = {} if tail_jump is None else {"tail_jump": tail_jump}
+    am.train_k(G, N, M, K, None, None, None, None, SEED, 0.005, 0.8, 0.88, 1e-8, 50, 5, 10, 1e-4,
+               0.5, 1e-4, CHUNK_SIZE, 3, 0.1, Device("cpu"), 0, original=True, rtol=0.1, Q_hist=3,
+               init_original="svd", P_init=P0.copy(), Q_init=Q0.copy(), solver="brqn", **extra)
+    expected = am.DEFAULT_TAIL_JUMP if tail_jump is None else tail_jump
+    assert seen["jump_rtol"] == expected

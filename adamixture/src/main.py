@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from . import utils
-from .adamixture import initialize_k, run_als, setup, train_k
+from .adamixture import DEFAULT_TAIL_JUMP, initialize_k, run_als, setup, train_k
 from ..model.br_qn import q_hessian_block_size
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
@@ -98,7 +98,7 @@ def main(args: argparse.Namespace, t0: float) -> int:
                     int(args.patience), float(args.tol_adam),
                     device_obj, threads_per_block,
                     original=(args.algorithm in ('brqn', 'sqpjump')), rtol=float(args.tol), Q_hist=args.Q_hist,
-                    solver=args.algorithm,
+                    solver=args.algorithm, tail_jump=float(getattr(args, "tail_jump", DEFAULT_TAIL_JUMP)),
                     init_original=args.init,
                     em_init_steps=int(args.em_init_steps),
                     P_init=P_init_last, Q_init=Q_init_last,
@@ -186,7 +186,7 @@ def main(args: argparse.Namespace, t0: float) -> int:
                     int(args.patience), float(args.tol_adam),
                     device_obj, threads_per_block,
                     original=(args.algorithm in ('brqn', 'sqpjump')), rtol=float(args.tol), Q_hist=args.Q_hist,
-                    solver=args.algorithm,
+                    solver=args.algorithm, tail_jump=float(getattr(args, "tail_jump", DEFAULT_TAIL_JUMP)),
                     init_original=args.init,
                     em_init_steps=int(args.em_init_steps),
                     P_init=best_P, Q_init=best_Q,

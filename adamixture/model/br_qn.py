@@ -76,6 +76,16 @@ def allocate_zal_history_buffers(
         ) from exc
 
 
+# Tail jumps: step-size adaptation (same defaults as the sqpjump solver) and the back-off cap on
+# iterations skipped after consecutive rejected jumps.
+JUMP_RHO_MAX = 0.995
+JUMP_GROW = 1.25
+JUMP_SHRINK = 0.5
+JUMP_KAPPA_MAX = 1.0
+JUMP_KAPPA_MIN = 0.05
+JUMP_SKIP_MAX = 7
+
+
 def q_hessian_block_size(K: int) -> int:
     """Individuals per Q-Hessian tile so the per-thread workspace,
     B * (K(K+1)/2 + 3K + 9) doubles, stays near 64 KB."""
@@ -110,7 +120,8 @@ def polish_sqp_qn(G: np.ndarray, P_init: np.ndarray, Q_init: np.ndarray,
 def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int,
                       K: int, M: int, N: int, tol: float, Q_hist: int,
                       patience: int, verbose: bool = True,
-                      q_block: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+                      q_block: int | None = None,
+                      jump_rtol: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """
     Description:
     Optimizes the P and Q matrices using the original ADMIXTURE algorithm on CPU:
@@ -129,6 +140,10 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
         patience (int): Iterations without log-likelihood improvement before stopping.
         verbose (bool): If True, log iteration progress and final likelihood.
         q_block (int | None): Q-Hessian tile size from the outer K run. If None, derived from K.
+        jump_rtol (float): If > 0, once an iteration changes the log-likelihood by less than
+            this fraction of it (the slow tail), later iterations also try a slow-mode jump
+            along their latest secant and keep it only when it raises the log-likelihood.
+            0 disables the tail jumps.
 
     Returns:
         tuple[np.ndarray, np.ndarray]: Optimized (P, Q) matrices.
@@ -163,6 +178,14 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
     best_in_cur = False
     wait = 0
 
+    # Slow-mode tail jumps (as in sqp_jump.py): enabled once an iteration gains less than
+    # jump_rtol * |LL|; kappa adapts like sqpjump's jump multiplier. The jump buffer is
+    # allocated on first use.
+    in_tail = False
+    kappa = 1.0
+    skip = streak = 0
+    PQ_jump = P_jump = Q_jump = x_jump = None
+
     for it in range(1, max_iter + 1):
         it_start = time.time()
 
@@ -195,6 +218,40 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
                     break
         ll_new = ll_qn if accept_qn else ll_base
 
+        accept_jump = False
+        if in_tail and skip > 0:
+            skip -= 1
+        elif in_tail:
+            # Extra candidate in the slow tail: extrapolate the double sweep along its slowest
+            # mode, y = x2 + kappa * rho_c / (1 - rho_c) * v with rho = <u, v> / <u, u> from this
+            # iteration's secant pair; keep it only if it beats the chosen point.
+            if PQ_jump is None:
+                PQ_jump = np.empty_like(PQ)
+                P_jump, Q_jump = PQ_jump[:M], PQ_jump[M:]
+                x_jump = PQ_jump.ravel()
+            off = ((it - 1) % Q_hist) * dim
+            u = U[off:off + dim].astype(np.float64)
+            uu = float(u @ u)
+            if uu > 0.0:
+                v = V[off:off + dim].astype(np.float64)
+                rho = float(u @ v) / uu
+                rho_c = min(max(rho, -JUMP_RHO_MAX), JUMP_RHO_MAX)
+                np.multiply(v, kappa * rho_c / (1.0 - rho_c), out=v)
+                np.add(x_next2_buf, v, out=x_jump)
+                sqp.project_p_box(P_jump, M, K)
+                sqp.project_q_simplex(Q_jump, N, K)
+                ll_y = tools.loglikelihood_packed(G.ctypes.data, M, N, P_jump, Q_jump)
+                if ll_y > ll_new:
+                    accept_jump = True
+                    ll_new = ll_y
+                    kappa = min(kappa * JUMP_GROW, JUMP_KAPPA_MAX)
+                    streak = 0
+                else:
+                    kappa = max(kappa * JUMP_SHRINK, JUMP_KAPPA_MIN)
+                    # Back off after consecutive misses (skip 1, 3, 7, ... iterations).
+                    streak += 1
+                    skip = min((1 << streak) - 1, JUMP_SKIP_MAX)
+
         best_before = ll_best
         if ll_new > ll_best:
             ll_best = ll_new
@@ -210,7 +267,12 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
             x_buf, x_best = x_best, x_buf
             best_in_cur = False
 
-        if accept_qn:
+        if accept_jump:
+            PQ, PQ_jump = PQ_jump, PQ
+            P_cur, P_jump = P_jump, P_cur
+            Q_cur, Q_jump = Q_jump, Q_cur
+            x_buf, x_jump = x_jump, x_buf
+        elif accept_qn:
             PQ, PQ_qn = PQ_qn, PQ
             P_cur, P_qn = P_qn, P_cur
             Q_cur, Q_qn = Q_qn, Q_cur
@@ -242,6 +304,8 @@ def optimize_original(G: np.ndarray, P: np.ndarray, Q: np.ndarray, max_iter: int
             if verbose:
                 log.info(f"    Converged at iteration {it} after {wait} iterations without improvement.")
             break
+        if jump_rtol > 0.0 and not in_tail and abs(diff) < jump_rtol * abs(ll_new):
+            in_tail = True
 
         ll_prev_iter = ll_new
 
