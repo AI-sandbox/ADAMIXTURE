@@ -41,6 +41,9 @@ class SNPReader:
     """
     _COMPRESSION_EXTENSIONS = (".gz", ".zst")
     _GENOTYPE_EXTENSIONS = (".bed", ".vcf", ".pgen", ".psam", ".pvar", ".fam", ".bim", ".bcf")
+    _BED_MAGIC = b"\x6c\x1b"
+    _BED_SNP_MAJOR = 0x01
+    _BED_INDIVIDUAL_MAJOR = 0x00
 
     def _open_zst(self, path: Path, mode: str):
         try:
@@ -391,6 +394,38 @@ class SNPReader:
                 return file_str[:-len(ext)]
         return str(Path(file).with_suffix(''))
 
+    def _check_bed_header(self, readable_bed_file: Path, bed_file: Path) -> None:
+        """
+        Description:
+        Checks the 3-byte PLINK 1 BED header: the magic bytes 0x6c 0x1b and the
+        SNP-major mode byte 0x01. Raises ValueError for anything else, including
+        individual-major files (mode byte 0x00), which this reader cannot decode.
+
+        Args:
+            readable_bed_file (Path): Uncompressed BED file to read the header from.
+            bed_file (Path): BED file as given by the user, used in error messages.
+
+        Returns:
+            None
+        """
+        with open(readable_bed_file, "rb") as bed:
+            header = bed.read(3)
+        if len(header) < 3 or header[:2] != self._BED_MAGIC:
+            msg = (
+                f"{bed_file} is not a PLINK 1 BED file: it does not start with the magic bytes 0x6c 0x1b."
+            )
+        elif header[2] == self._BED_INDIVIDUAL_MAJOR:
+            msg = (
+                f"{bed_file} is in individual-major mode, which is not supported. "
+                "Convert it to SNP-major with: plink --bfile <prefix> --make-bed --out <new_prefix>"
+            )
+        elif header[2] != self._BED_SNP_MAJOR:
+            msg = f"{bed_file} has an unknown BED mode byte 0x{header[2]:02x} (expected 0x01, SNP-major)."
+        else:
+            return
+        log.error(f"    Error: {msg}")
+        raise ValueError(msg)
+
     def _read_bed(
         self,
         file: str,
@@ -434,13 +469,18 @@ class SNPReader:
         with self._materialize_binary(bed_file) as readable_bed_file:
             from .utils import cap_cpu_chunk_size
 
+            self._check_bed_header(readable_bed_file, bed_file)
+
+            M_total = len(keep_mask)
             file_size = readable_bed_file.stat().st_size
-            if N_bytes > 0:
-                assert ((file_size - 3) % N_bytes) == 0, "bim file doesn't match!"
-                M_total = (file_size - 3) // N_bytes
-            else:
-                M_total = len(keep_mask)
-            assert len(keep_mask) == M_total, "bim file doesn't match!"
+            expected_size = 3 + M_total * N_bytes
+            if file_size != expected_size:
+                msg = (
+                    f"BED file size does not match the .fam/.bim files: {bed_file} holds {file_size} bytes uncompressed, "
+                    f"but {N} samples and {M_total} variants need {expected_size} bytes."
+                )
+                log.error(f"    Error: {msg}")
+                raise ValueError(msg)
 
             M = int(keep_mask.sum())
             skipped = M_total - M
