@@ -391,9 +391,9 @@ cpdef void alleleFrequency(uint8_t[:, ::1] G, float[::1] f, int M, int N) noexce
     Returns:
         None
     """
-    cdef size_t x
+    cdef Py_ssize_t x
     for x in prange(M, schedule='guided'):
-        f[x] = _snp_af(&G[x, 0], N)
+        f[x] = _snp_af(&G[x, 0], <size_t>N)
 
 
 cdef inline void _af_packed_row(const uint8_t* g_row, float* f_out, Py_ssize_t valid, Py_ssize_t N) noexcept nogil:
@@ -611,7 +611,7 @@ cpdef double KL(double[:, ::1] Q1, double[:, ::1] Q2, int N, int K) noexcept nog
         double: The average divergence per sample.
     """
     cdef:
-        size_t i, k
+        Py_ssize_t i, k
         double eps = 1e-10
         double acc = 0.0
         double ai, bi, bi_pos, m
@@ -758,7 +758,8 @@ cpdef bint svd_xtx_o(const uint8_t[:, ::1] G, const int M, const int N,
         size_t total_bytes
         int tile, blk, c, tid, t, k, err = 0
         int* errp = &err
-        size_t i0, i1, j0, i
+        size_t i0, i1, j0
+        Py_ssize_t i
         const float* wp = &w[0] if w is not None else NULL
         float* Ot
         double* H_all
@@ -803,11 +804,11 @@ cpdef bint svd_xtx_o(const uint8_t[:, ::1] G, const int M, const int N,
                                     Ot, H_t, ws)
             free(ws)
         if err == 0:
-            for i in prange(<size_t>N, schedule='static'):
+            for i in prange(<Py_ssize_t>N, schedule='static'):
                 for k in range(kp):
                     acc = 0.0
                     for t in range(n_threads):
-                        acc = acc + H_all[<size_t>t * per_thread_elems + <size_t>k * Np + i]
+                        acc = acc + H_all[<size_t>t * per_thread_elems + <size_t>k * Np + <size_t>i]
                     out[i, k] = <float>acc
     free(H_all)
     free(Ot)

@@ -10,7 +10,8 @@ from adamixture.src.utils_c import tools
 
 
 def _assert_matches_savetxt(mat: np.ndarray, out_file: Path, ref_file: Path, atol: float = 1e-6) -> None:
-    np.savetxt(ref_file, mat, delimiter=" ", fmt="%.6f")
+    with open(ref_file, "wb") as fh:
+        np.savetxt(fh, mat, delimiter=" ", fmt="%.6f", newline="\n")
     raw_fast = out_file.read_bytes()
     raw_ref = ref_file.read_bytes()
 
