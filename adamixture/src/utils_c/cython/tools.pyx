@@ -1,10 +1,13 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, initializedcheck=False, cdivision=True
+from cpython.buffer cimport PyBUF_READ
+from cpython.memoryview cimport PyMemoryView_FromMemory
 cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport fmax, fmin, log, sqrtf, sqrt
 from libc.stdlib cimport calloc, free, malloc
 from libc.stdint cimport uint8_t, uint32_t, uintptr_t, int32_t, uint64_t
 
+import os
 import numpy as np
 
 cdef extern from "blas_helper.h" nogil:
@@ -48,6 +51,16 @@ cdef extern from "fast_cpu.h" nogil:
         ADM_FS_TILE
         ADM_FS_NI
         ADM_FL_KMAX
+
+
+cdef extern from "fast_io.h" nogil:
+    ctypedef struct adm_io_buf_t:
+        char* data
+        size_t len
+        size_t cap
+    void adm_io_buf_free(adm_io_buf_t* b)
+    int adm_io_format_rows_fast9(const double* chunk_mat, size_t r0, size_t r1, size_t K, char* chunk_out)
+    int adm_io_format_rows_var(const double* chunk_mat, size_t r0, size_t r1, size_t K, adm_io_buf_t* out)
 
 _FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
 cdef bint _use_fast = (adm_fast_available() != 0) and _FAST_ENV
@@ -939,3 +952,161 @@ cpdef bint svd_xtx_o(const uint8_t[:, ::1] G, const int M, const int N,
     if err:
         raise MemoryError("svd_xtx_o")
     return True
+
+
+cdef inline void _write_raw_all(object f, const char* buf, size_t n_bytes):
+    cdef:
+        Py_ssize_t total = <Py_ssize_t>n_bytes
+        Py_ssize_t written = 0
+        Py_ssize_t nw
+        object mv, sub_mv, res
+    if total <= 0:
+        return
+    mv = PyMemoryView_FromMemory(<char*>buf, total, PyBUF_READ)
+    while written < total:
+        sub_mv = mv if written == 0 else mv[written:total]
+        res = f.write(sub_mv)
+        if res is None:
+            raise OSError("Write returned None while saving matrix")
+        nw = <Py_ssize_t>res
+        if nw <= 0:
+            raise OSError("Short write while saving matrix")
+        written += nw
+
+
+cpdef void save_matrix_f6(const double[:, ::1] mat, object path):
+    """
+    Description:
+    Writes a 2D C-contiguous float64 matrix to ``path`` in space-delimited
+    ``%.6f`` ASCII format (one row per line, newline-terminated), parallelizing
+    formatting across OpenMP threads in bounded-memory row chunks.
+
+    Args:
+        mat (const double[:, ::1]): 2D contiguous float64 matrix (rows x cols).
+        path (str | os.PathLike): Destination file path.
+    """
+    if mat is None:
+        raise ValueError("mat must not be None")
+
+    cdef:
+        Py_ssize_t n_rows = mat.shape[0]
+        Py_ssize_t n_cols = mat.shape[1]
+        int n_threads = omp.omp_get_max_threads()
+        int n_workers, tid, fast_ok, var_ok
+        size_t u_rows, u_cols, row_fast_bytes, target_buf, chunk_rows
+        size_t row_offset, c_rows, q_rows, rem_rows, u_tid, r0, r1
+        const double* mat_ptr
+        char* chunk_buf = NULL
+        uint8_t* worker_ok = NULL
+        adm_io_buf_t* t_bufs = NULL
+        Py_ssize_t nl_rem, nl_step
+        bytes nl_chunk
+
+    if n_threads < 1:
+        n_threads = 1
+
+    with open(os.fspath(path), "wb", buffering=0) as f:
+        if n_rows <= 0:
+            return
+        if n_cols <= 0:
+            nl_step = 65536 if n_rows > 65536 else n_rows
+            nl_chunk = b"\n" * nl_step
+            nl_rem = n_rows
+            while nl_rem > 0:
+                if nl_rem < nl_step:
+                    nl_chunk = b"\n" * nl_rem
+                    _write_raw_all(f, <const char*>nl_chunk, <size_t>nl_rem)
+                    break
+                _write_raw_all(f, <const char*>nl_chunk, <size_t>nl_step)
+                nl_rem -= nl_step
+            return
+
+        u_rows = <size_t>n_rows
+        u_cols = <size_t>n_cols
+        if u_cols > (<size_t>-1) // 384:
+            raise MemoryError("save_matrix_f6: column count overflow")
+        row_fast_bytes = u_cols * 9
+        target_buf = <size_t>(8 * 1024 * 1024)
+        chunk_rows = target_buf // row_fast_bytes
+        if chunk_rows < 1:
+            chunk_rows = 1
+        if chunk_rows > u_rows:
+            chunk_rows = u_rows
+
+        chunk_buf = <char*>malloc(chunk_rows * row_fast_bytes)
+        worker_ok = <uint8_t*>malloc(<size_t>n_threads * sizeof(uint8_t))
+        if chunk_buf == NULL or worker_ok == NULL:
+            free(worker_ok)
+            free(chunk_buf)
+            raise MemoryError("save_matrix_f6: out of memory allocating I/O buffer")
+
+        try:
+            row_offset = 0
+            while row_offset < u_rows:
+                c_rows = u_rows - row_offset
+                if c_rows > chunk_rows:
+                    c_rows = chunk_rows
+                mat_ptr = &mat[<Py_ssize_t>row_offset, 0]
+
+                if n_threads == 1 or c_rows == 1:
+                    with nogil:
+                        fast_ok = adm_io_format_rows_fast9(mat_ptr, 0, c_rows, u_cols, chunk_buf)
+                else:
+                    n_workers = n_threads if <size_t>n_threads <= c_rows else <int>c_rows
+                    q_rows = c_rows // <size_t>n_workers
+                    rem_rows = c_rows % <size_t>n_workers
+                    with nogil:
+                        for tid in prange(n_workers, schedule='static'):
+                            u_tid = <size_t>tid
+                            r0 = u_tid * q_rows + (u_tid if u_tid < rem_rows else rem_rows)
+                            r1 = r0 + q_rows + (1 if u_tid < rem_rows else 0)
+                            worker_ok[tid] = <uint8_t>adm_io_format_rows_fast9(
+                                mat_ptr, r0, r1, u_cols, chunk_buf
+                            )
+                    fast_ok = 1
+                    for tid in range(n_workers):
+                        if worker_ok[tid] == 0:
+                            fast_ok = 0
+                            break
+
+                if fast_ok:
+                    _write_raw_all(f, chunk_buf, c_rows * row_fast_bytes)
+                else:
+                    if t_bufs == NULL:
+                        t_bufs = <adm_io_buf_t*>calloc(<size_t>n_threads, sizeof(adm_io_buf_t))
+                        if t_bufs == NULL:
+                            raise MemoryError("save_matrix_f6: out of memory allocating fallback buffers")
+                    if n_threads == 1 or c_rows == 1:
+                        with nogil:
+                            var_ok = adm_io_format_rows_var(mat_ptr, 0, c_rows, u_cols, &t_bufs[0])
+                        if not var_ok:
+                            raise MemoryError("save_matrix_f6: out of memory formatting matrix")
+                        _write_raw_all(f, t_bufs[0].data, t_bufs[0].len)
+                    else:
+                        n_workers = n_threads if <size_t>n_threads <= c_rows else <int>c_rows
+                        q_rows = c_rows // <size_t>n_workers
+                        rem_rows = c_rows % <size_t>n_workers
+                        with nogil:
+                            for tid in prange(n_workers, schedule='static'):
+                                u_tid = <size_t>tid
+                                r0 = u_tid * q_rows + (u_tid if u_tid < rem_rows else rem_rows)
+                                r1 = r0 + q_rows + (1 if u_tid < rem_rows else 0)
+                                worker_ok[tid] = <uint8_t>adm_io_format_rows_var(
+                                    mat_ptr, r0, r1, u_cols, &t_bufs[tid]
+                                )
+                        for tid in range(n_workers):
+                            if worker_ok[tid] == 0:
+                                raise MemoryError("save_matrix_f6: out of memory formatting matrix")
+                        for tid in range(n_workers):
+                            if t_bufs[tid].len > 0:
+                                _write_raw_all(f, t_bufs[tid].data, t_bufs[tid].len)
+
+                row_offset += c_rows
+        finally:
+            if t_bufs != NULL:
+                for tid in range(n_threads):
+                    adm_io_buf_free(&t_bufs[tid])
+                free(t_bufs)
+            free(worker_ok)
+            free(chunk_buf)
+

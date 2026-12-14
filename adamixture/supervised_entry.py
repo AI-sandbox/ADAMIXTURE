@@ -391,16 +391,7 @@ def main() -> None:
     # ── Save outputs ──────────────────────────────────────────────────────────
     out_path = Path(args.save_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-
-    q_file = out_path / f"{args.name}.{K}.Q"
-    np.savetxt(str(q_file), Q_opt, delimiter=" ", fmt="%.6f")
-
-    if not args.no_freqs:
-        p_file = out_path / f"{args.name}.{K}.P"
-        np.savetxt(str(p_file), P_opt, delimiter=" ", fmt="%.6f")
-        log.info("    Q and P matrices saved.")
-    else:
-        log.info("    Q matrix saved.")
+    utils.write_outputs(Q_opt, args.name, K, out_path, P=None if args.no_freqs else P_opt)
 
     # ── Optional plot ─────────────────────────────────────────────────────────
     if args.plot is not None:

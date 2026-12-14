@@ -242,9 +242,7 @@ def main() -> None:
     # ── Save output ───────────────────────────────────────────────────────────
     out_path = Path(args.save_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    q_file = out_path / f"{args.name}.{K}.Q"
-    np.savetxt(str(q_file), Q_opt, delimiter=" ", fmt="%.6f")
-    log.info("    Q matrix saved.")
+    utils.write_outputs(Q_opt, args.name, K, out_path)
 
     # ── Optional plot ─────────────────────────────────────────────────────────
     if args.plot is not None:

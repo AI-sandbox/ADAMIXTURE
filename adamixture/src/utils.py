@@ -705,6 +705,15 @@ def clumppling_replicate_warning() -> str:
     )
 
 
+def _as_matrix_f64(arr: np.ndarray) -> np.ndarray:
+    mat = np.ascontiguousarray(arr, dtype=np.float64)
+    if mat.ndim == 1:
+        mat = mat.reshape(-1, 1)
+    elif mat.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D matrix, got shape {mat.shape}")
+    return mat
+
+
 def write_outputs(Q: np.ndarray, run_name: str, K: int, out_path: str | Path, P: np.ndarray = None) -> None:
     """
     Description:
@@ -720,10 +729,12 @@ def write_outputs(Q: np.ndarray, run_name: str, K: int, out_path: str | Path, P:
     Returns:
         None
     """
+    from .utils_c import tools
+
     out_path = Path(out_path)
-    np.savetxt(out_path/f"{run_name}.{K}.Q", Q, delimiter=' ', fmt="%.6f")
+    tools.save_matrix_f6(_as_matrix_f64(Q), str(out_path / f"{run_name}.{K}.Q"))
     if P is not None:
-        np.savetxt(out_path/f"{run_name}.{K}.P", P, delimiter=' ', fmt="%.6f")
+        tools.save_matrix_f6(_as_matrix_f64(P), str(out_path / f"{run_name}.{K}.P"))
         log.info("    Q and P matrices saved.")
     else:
         log.info("    Q matrix saved.")
