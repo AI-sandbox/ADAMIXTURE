@@ -92,7 +92,6 @@ By default, the following files will be output to the `SAVE_PATH` directory (the
 
 - A `.P` file, similar to ADMIXTURE.
 - A `.Q` file, similar to ADMIXTURE.
-- A `.png` plot file containing the visualization of the inferred ancestry proportions (Q matrix).
 
 Logs are printed to the `stdout` channel by default. If you want to save them to a file, you can use the command `tee` along with a pipe:
 
@@ -244,7 +243,7 @@ Rough working-memory estimates in **bytes** are:
 | CPU RAM | `N*M/4 + 8*N*K² + 96*K*(M+N)` |
 | CUDA GPU VRAM | `8*(M+3*N)*K² + 160*K*(M+N)` *(+ `N*M/4` when GPU-resident)* |
 
-Divide by `2^30` for GiB and allow headroom for runtime overhead, CV, and multi-K runs. Apple MPS uses shared memory and mostly FP32 buffers, so the CUDA estimate does not directly apply.
+Divide by `2^30` for GiB and allow headroom for runtime overhead and multi-K runs. With `--cv` (`F` folds, default `5`), CUDA GPU VRAM peak is unchanged (an `N*M/4` backup is kept in host RAM when GPU-resident), whereas CPU `--cv` buffers held-out fold indices (`~(4 + 5/F)*N*M` bytes, or `~(9/F)*N*M` bytes in streaming mode above `2.1B` genotypes). Apple MPS uses shared memory and mostly FP32 buffers, so the CUDA estimate does not directly apply.
 
 ## Solvers
 
