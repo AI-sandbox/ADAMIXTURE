@@ -1626,6 +1626,294 @@ freq_kernel(const uint8_t* __restrict__ G, int64_t N, int64_t m_start, int64_t m
     }
 }
 
+// --------------------------------------------------------------------------------
+// Cross-validation kernels on 2-bit packed genotypes:
+//   * cv_row_counts_kernel / cv_compact_non_missing_i32_kernel: exact row-major
+//     non-missing counts and int32 flat-index extraction matching CPU CV.
+//   * cv_mask_entries_kernel / cv_restore_entries_kernel: race-free parallel
+//     2-bit masking & restoration via 32-bit aligned atomicOr / atomicAnd.
+//   * cv_deviance_entries_kernel: double-precision squared binomial deviance sum.
+//   * cv_mask_hash_kernel / cv_deviance_hash_kernel: zero-index-buffer SplitMix64
+//     streaming hash-fold masking and deviance evaluation for large matrices.
+// --------------------------------------------------------------------------------
+__global__ void __launch_bounds__(256)
+cv_row_counts_kernel(const uint8_t* __restrict__ G, int64_t N, int64_t m_start,
+                     int64_t m_count, int64_t* __restrict__ counts)
+{
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_global = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int64_t n_warps = ((int64_t)gridDim.x * blockDim.x) >> 5;
+    const int64_t n_rows = (m_count + 3) >> 2;
+    for (int64_t row = warp_global; row < n_rows; row += n_warps) {
+        const uint8_t* grow = G + row * N;
+        int64_t cnts[4] = {0, 0, 0, 0};
+        for (int64_t n = lane; n < N; n += 32) {
+            const uint32_t b = grow[n];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                cnts[s] += (((b >> (2 * s)) & 3u) != 3u);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                cnts[s] += __shfl_xor_sync(0xffffffffu, cnts[s], o);
+            }
+        }
+        if (lane < 4) {
+            const int64_t m = row * 4 + lane;
+            if (m < m_count) {
+                counts[m_start + m] = cnts[lane];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+cv_compact_non_missing_i32_kernel(const uint8_t* __restrict__ G,
+                                  const int64_t* __restrict__ row_offsets,
+                                  int64_t N, int64_t m_start, int64_t m_count,
+                                  int32_t* __restrict__ out)
+{
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_global = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int64_t n_warps = ((int64_t)gridDim.x * blockDim.x) >> 5;
+    const uint32_t lower_mask = (1u << lane) - 1u;
+
+    for (int64_t m_local = warp_global; m_local < m_count; m_local += n_warps) {
+        const int64_t m_global = m_start + m_local;
+        int64_t pos = (m_global == 0) ? 0 : row_offsets[m_global - 1];
+        const uint8_t* grow = G + (m_local >> 2) * N;
+        const int shift = (int)((m_local & 3) << 1);
+        const int64_t base_idx = m_global * N;
+
+        for (int64_t n0 = 0; n0 < N; n0 += 32) {
+            const int64_t n = n0 + lane;
+            const bool obs = (n < N) && (((grow[n] >> shift) & 3u) != 3u);
+            const uint32_t ballot = __ballot_sync(0xffffffffu, obs);
+            if (obs) {
+                const int rank = __popc(ballot & lower_mask);
+                out[pos + rank] = (int32_t)(base_idx + n);
+            }
+            pos += __popc(ballot);
+        }
+    }
+}
+
+template <typename IndexT>
+__global__ void __launch_bounds__(256)
+cv_mask_entries_kernel(uint8_t* __restrict__ G, const IndexT* __restrict__ flat_entries,
+                       uint8_t* __restrict__ saved_values, int64_t n_entries, int64_t N)
+{
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_entries;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t idx = (int64_t)flat_entries[i];
+        const int64_t row = idx / N;
+        const int64_t col = idx % N;
+        const int64_t byte_index = (row >> 2) * N + col;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(G + byte_index);
+        uint32_t* word_ptr = reinterpret_cast<uint32_t*>(addr & ~uintptr_t(3));
+        const uint32_t bit_shift = (uint32_t)(((addr & uintptr_t(3)) << 3) + ((row & 3) << 1));
+        const uint32_t old_word = atomicOr(word_ptr, 3u << bit_shift);
+        saved_values[i] = (uint8_t)((old_word >> bit_shift) & 3u);
+    }
+}
+
+template <typename IndexT>
+__global__ void __launch_bounds__(256)
+cv_restore_entries_kernel(uint8_t* __restrict__ G, const IndexT* __restrict__ flat_entries,
+                          const uint8_t* __restrict__ saved_values, int64_t n_entries, int64_t N)
+{
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_entries;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t idx = (int64_t)flat_entries[i];
+        const int64_t row = idx / N;
+        const int64_t col = idx % N;
+        const int64_t byte_index = (row >> 2) * N + col;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(G + byte_index);
+        uint32_t* word_ptr = reinterpret_cast<uint32_t*>(addr & ~uintptr_t(3));
+        const uint32_t bit_shift = (uint32_t)(((addr & uintptr_t(3)) << 3) + ((row & 3) << 1));
+        const uint32_t clear_mask = ~(3u << bit_shift);
+        const uint32_t set_mask = ((uint32_t)(saved_values[i] & 3u)) << bit_shift;
+        atomicAnd(word_ptr, clear_mask);
+        if (set_mask != 0u) {
+            atomicOr(word_ptr, set_mask);
+        }
+    }
+}
+
+__device__ __forceinline__ double cv_entry_deviance(uint32_t g, const double* __restrict__ p_row,
+                                                    const double* __restrict__ q_row, int K)
+{
+    double mu = 0.0;
+    for (int k = 0; k < K; ++k) {
+        mu += q_row[k] * p_row[k];
+    }
+    mu *= 2.0;
+    if (mu < 1e-10) {
+        mu = 1e-10;
+    } else if (mu > 2.0 - 1e-10) {
+        mu = 2.0 - 1e-10;
+    }
+    if (g == 0u) {
+        return 2.0 * ::log(2.0 / (2.0 - mu));
+    } else if (g == 1u) {
+        return -::log(mu * (2.0 - mu));
+    } else {
+        return 2.0 * ::log(2.0 / mu);
+    }
+}
+
+template <typename IndexT>
+__global__ void __launch_bounds__(256)
+cv_deviance_entries_kernel(const uint8_t* __restrict__ saved_values,
+                           const IndexT* __restrict__ flat_entries,
+                           const double* __restrict__ P,
+                           const double* __restrict__ Q,
+                           int64_t n_entries, int64_t N, int K,
+                           double* __restrict__ out)
+{
+    __shared__ double red[8];
+    double acc = 0.0;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_entries;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t idx = (int64_t)flat_entries[i];
+        const int64_t row = idx / N;
+        const int64_t col = idx % N;
+        acc += cv_entry_deviance((uint32_t)saved_values[i], P + row * K, Q + col * K, K);
+    }
+    acc = warp_sum_d(acc);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double block_sum = 0.0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) block_sum += red[w];
+        atomicAdd(out, block_sum);
+    }
+}
+
+__device__ __forceinline__ bool cv_in_hash_fold(uint64_t idx, uint64_t seed,
+                                                uint64_t n_folds, uint64_t fold)
+{
+    uint64_t h = idx + seed + 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return (h % n_folds) == fold;
+}
+
+__global__ void __launch_bounds__(256)
+cv_mask_hash_kernel(uint8_t* __restrict__ G, int64_t N, int64_t m_start, int64_t m_count,
+                    uint64_t seed, uint64_t n_folds, uint64_t fold,
+                    int64_t* __restrict__ masked_count)
+{
+    static_assert(sizeof(unsigned long long) == sizeof(int64_t), "64-bit unsigned long long required");
+    __shared__ unsigned long long red[8];
+    const int64_t n_rows = (m_count + 3) >> 2;
+    const int64_t total_bytes = n_rows * N;
+    unsigned long long local_cnt = 0;
+
+    for (int64_t idx_byte = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx_byte < total_bytes;
+         idx_byte += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx_byte / N;
+        const int64_t n = idx_byte % N;
+        const uint8_t b = G[idx_byte];
+        uint8_t new_b = b;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int64_t m_local = r * 4 + s;
+            if (m_local < m_count) {
+                const uint32_t g = (b >> (2 * s)) & 3u;
+                if (g != 3u) {
+                    const uint64_t flat_idx = (uint64_t)(m_start + m_local) * (uint64_t)N + (uint64_t)n;
+                    if (cv_in_hash_fold(flat_idx, seed, n_folds, fold)) {
+                        new_b |= (uint8_t)(3u << (2 * s));
+                        ++local_cnt;
+                    }
+                }
+            }
+        }
+        if (new_b != b) {
+            G[idx_byte] = new_b;
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        local_cnt += __shfl_down_sync(0xffffffffu, local_cnt, o);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = local_cnt;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long block_cnt = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) block_cnt += red[w];
+        if (block_cnt > 0) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(masked_count), block_cnt);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+cv_deviance_hash_kernel(const uint8_t* __restrict__ G,
+                        const double* __restrict__ P,
+                        const double* __restrict__ Q,
+                        int64_t N, int K, int64_t m_start, int64_t m_count,
+                        uint64_t seed, uint64_t n_folds, uint64_t fold,
+                        double* __restrict__ out)
+{
+    __shared__ double red[8];
+    const int64_t n_rows = (m_count + 3) >> 2;
+    const int64_t total_bytes = n_rows * N;
+    double acc = 0.0;
+
+    for (int64_t idx_byte = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx_byte < total_bytes;
+         idx_byte += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx_byte / N;
+        const int64_t n = idx_byte % N;
+        const uint8_t b = G[idx_byte];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int64_t m_local = r * 4 + s;
+            if (m_local < m_count) {
+                const uint32_t g = (b >> (2 * s)) & 3u;
+                if (g != 3u) {
+                    const int64_t m_global = m_start + m_local;
+                    const uint64_t flat_idx = (uint64_t)m_global * (uint64_t)N + (uint64_t)n;
+                    if (cv_in_hash_fold(flat_idx, seed, n_folds, fold)) {
+                        acc += cv_entry_deviance(g, P + m_global * K, Q + n * K, K);
+                    }
+                }
+            }
+        }
+    }
+
+    acc = warp_sum_d(acc);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double block_sum = 0.0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) block_sum += red[w];
+        atomicAdd(out, block_sum);
+    }
+}
+
 int sm_count(const torch::Tensor& t) {
     int dev = t.get_device();
     int sms = 0;
@@ -2122,6 +2410,160 @@ void freq(const torch::Tensor& G, int64_t m_start, int64_t m_count, torch::Tenso
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void cv_row_counts(const torch::Tensor& G, int64_t m_start, int64_t m_count, torch::Tensor counts) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(counts.is_cuda() && counts.scalar_type() == torch::kInt64 && counts.is_contiguous(), "counts must be contiguous CUDA int64");
+    TORCH_CHECK(m_start % 4 == 0, "m_start must be a multiple of 4");
+    if (m_count <= 0) return;
+    TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
+    TORCH_CHECK(counts.numel() >= m_start + m_count, "counts tensor too small");
+    const int64_t N = G.size(1);
+    const int64_t n_rows = (m_count + 3) / 4;
+    const unsigned blocks = (unsigned)std::min<int64_t>((n_rows + 7) / 8, (int64_t)sm_count(G) * 32);
+    cv_row_counts_kernel<<<std::max(1u, blocks), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        G.data_ptr<uint8_t>(), N, m_start, m_count, counts.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_compact_non_missing_i32(const torch::Tensor& G, const torch::Tensor& row_offsets,
+                                int64_t m_start, int64_t m_count, torch::Tensor out) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(row_offsets.is_cuda() && row_offsets.scalar_type() == torch::kInt64 && row_offsets.is_contiguous(),
+                "row_offsets must be contiguous CUDA int64");
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kInt32 && out.is_contiguous(),
+                "out must be contiguous CUDA int32");
+    TORCH_CHECK(m_start % 4 == 0, "m_start must be a multiple of 4");
+    if (m_count <= 0 || out.numel() == 0) return;
+    TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
+    TORCH_CHECK(row_offsets.numel() >= m_start + m_count, "row_offsets tensor too small");
+    const int64_t N = G.size(1);
+    const unsigned blocks = (unsigned)std::min<int64_t>((m_count + 7) / 8, (int64_t)sm_count(G) * 32);
+    cv_compact_non_missing_i32_kernel<<<std::max(1u, blocks), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        G.data_ptr<uint8_t>(), row_offsets.data_ptr<int64_t>(), N, m_start, m_count, out.data_ptr<int32_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_mask_entries(torch::Tensor G, const torch::Tensor& flat_entries, torch::Tensor saved_values) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(flat_entries.is_cuda() && flat_entries.is_contiguous(), "flat_entries must be contiguous CUDA tensor");
+    TORCH_CHECK(saved_values.is_cuda() && saved_values.scalar_type() == torch::kUInt8 && saved_values.is_contiguous(),
+                "saved_values must be contiguous CUDA uint8");
+    const int64_t n_entries = flat_entries.numel();
+    TORCH_CHECK(saved_values.numel() >= n_entries, "saved_values tensor too small");
+    if (n_entries == 0) return;
+    const int64_t N = G.size(1);
+    const unsigned blocks = (unsigned)std::min<int64_t>((n_entries + 255) / 256, (int64_t)sm_count(G) * 32);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (flat_entries.scalar_type() == torch::kInt32) {
+        cv_mask_entries_kernel<int32_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            G.data_ptr<uint8_t>(), flat_entries.data_ptr<int32_t>(), saved_values.data_ptr<uint8_t>(), n_entries, N);
+    } else if (flat_entries.scalar_type() == torch::kInt64) {
+        cv_mask_entries_kernel<int64_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            G.data_ptr<uint8_t>(), flat_entries.data_ptr<int64_t>(), saved_values.data_ptr<uint8_t>(), n_entries, N);
+    } else {
+        TORCH_CHECK(false, "flat_entries must be int32 or int64");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_restore_entries(torch::Tensor G, const torch::Tensor& flat_entries, const torch::Tensor& saved_values) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(flat_entries.is_cuda() && flat_entries.is_contiguous(), "flat_entries must be contiguous CUDA tensor");
+    TORCH_CHECK(saved_values.is_cuda() && saved_values.scalar_type() == torch::kUInt8 && saved_values.is_contiguous(),
+                "saved_values must be contiguous CUDA uint8");
+    const int64_t n_entries = flat_entries.numel();
+    TORCH_CHECK(saved_values.numel() >= n_entries, "saved_values tensor too small");
+    if (n_entries == 0) return;
+    const int64_t N = G.size(1);
+    const unsigned blocks = (unsigned)std::min<int64_t>((n_entries + 255) / 256, (int64_t)sm_count(G) * 32);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (flat_entries.scalar_type() == torch::kInt32) {
+        cv_restore_entries_kernel<int32_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            G.data_ptr<uint8_t>(), flat_entries.data_ptr<int32_t>(), saved_values.data_ptr<uint8_t>(), n_entries, N);
+    } else if (flat_entries.scalar_type() == torch::kInt64) {
+        cv_restore_entries_kernel<int64_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            G.data_ptr<uint8_t>(), flat_entries.data_ptr<int64_t>(), saved_values.data_ptr<uint8_t>(), n_entries, N);
+    } else {
+        TORCH_CHECK(false, "flat_entries must be int32 or int64");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_deviance_entries(const torch::Tensor& saved_values, const torch::Tensor& flat_entries,
+                         const torch::Tensor& P, const torch::Tensor& Q, int64_t N, torch::Tensor out) {
+    TORCH_CHECK(saved_values.is_cuda() && saved_values.scalar_type() == torch::kUInt8 && saved_values.is_contiguous(),
+                "saved_values must be contiguous CUDA uint8");
+    TORCH_CHECK(flat_entries.is_cuda() && flat_entries.is_contiguous(),
+                "flat_entries must be contiguous CUDA tensor");
+    TORCH_CHECK(P.is_cuda() && P.scalar_type() == torch::kFloat64 && P.is_contiguous(),
+                "P must be contiguous CUDA float64");
+    TORCH_CHECK(Q.is_cuda() && Q.scalar_type() == torch::kFloat64 && Q.is_contiguous(),
+                "Q must be contiguous CUDA float64");
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kFloat64 && out.numel() >= 1,
+                "out must be CUDA float64");
+    const int64_t n_entries = flat_entries.numel();
+    TORCH_CHECK(saved_values.numel() >= n_entries, "saved_values tensor too small");
+    TORCH_CHECK(P.size(1) == Q.size(1) && Q.size(0) == N, "P/Q shape mismatch");
+    if (n_entries == 0) return;
+    const int K = (int)P.size(1);
+    const unsigned blocks = (unsigned)std::min<int64_t>((n_entries + 255) / 256, (int64_t)sm_count(P) * 32);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (flat_entries.scalar_type() == torch::kInt32) {
+        cv_deviance_entries_kernel<int32_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            saved_values.data_ptr<uint8_t>(), flat_entries.data_ptr<int32_t>(),
+            P.data_ptr<double>(), Q.data_ptr<double>(), n_entries, N, K, out.data_ptr<double>());
+    } else if (flat_entries.scalar_type() == torch::kInt64) {
+        cv_deviance_entries_kernel<int64_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            saved_values.data_ptr<uint8_t>(), flat_entries.data_ptr<int64_t>(),
+            P.data_ptr<double>(), Q.data_ptr<double>(), n_entries, N, K, out.data_ptr<double>());
+    } else {
+        TORCH_CHECK(false, "flat_entries must be int32 or int64");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_mask_hash(torch::Tensor G, int64_t m_start, int64_t m_count,
+                  int64_t seed, int64_t n_folds, int64_t fold, torch::Tensor masked_count) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(masked_count.is_cuda() && masked_count.scalar_type() == torch::kInt64 && masked_count.numel() >= 1,
+                "masked_count must be CUDA int64");
+    TORCH_CHECK(m_start % 4 == 0, "m_start must be a multiple of 4");
+    TORCH_CHECK(n_folds >= 1 && fold >= 0 && fold < n_folds, "invalid fold / n_folds");
+    const int64_t N = G.size(1);
+    if (m_count <= 0 || N <= 0) return;
+    TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
+    const int64_t total_bytes = ((m_count + 3) / 4) * N;
+    const unsigned blocks = (unsigned)std::min<int64_t>((total_bytes + 255) / 256, (int64_t)sm_count(G) * 32);
+    cv_mask_hash_kernel<<<std::max(1u, blocks), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        G.data_ptr<uint8_t>(), N, m_start, m_count,
+        (uint64_t)seed, (uint64_t)n_folds, (uint64_t)fold,
+        masked_count.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_deviance_hash(const torch::Tensor& G, const torch::Tensor& P, const torch::Tensor& Q,
+                      int64_t m_start, int64_t m_count, int64_t seed, int64_t n_folds,
+                      int64_t fold, torch::Tensor out) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(P.is_cuda() && P.scalar_type() == torch::kFloat64 && P.is_contiguous(), "P must be contiguous CUDA float64");
+    TORCH_CHECK(Q.is_cuda() && Q.scalar_type() == torch::kFloat64 && Q.is_contiguous(), "Q must be contiguous CUDA float64");
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kFloat64 && out.numel() >= 1, "out must be CUDA float64");
+    TORCH_CHECK(m_start % 4 == 0, "m_start must be a multiple of 4");
+    TORCH_CHECK(n_folds >= 1 && fold >= 0 && fold < n_folds, "invalid fold / n_folds");
+    const int64_t N = G.size(1);
+    if (m_count <= 0 || N <= 0) return;
+    TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
+    TORCH_CHECK(P.size(1) == Q.size(1) && Q.size(0) == N, "P/Q shape mismatch");
+    const int K = (int)P.size(1);
+    const int64_t total_bytes = ((m_count + 3) / 4) * N;
+    const unsigned blocks = (unsigned)std::min<int64_t>((total_bytes + 255) / 256, (int64_t)sm_count(G) * 32);
+    cv_deviance_hash_kernel<<<std::max(1u, blocks), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        G.data_ptr<uint8_t>(), P.data_ptr<double>(), Q.data_ptr<double>(),
+        N, K, m_start, m_count, (uint64_t)seed, (uint64_t)n_folds, (uint64_t)fold,
+        out.data_ptr<double>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 TORCH_LIBRARY(fused_kernel, m) {
     m.def("freq(Tensor G, int m_start, int m_count, Tensor(a!) f) -> ()");
     m.def("svd_xv(Tensor G, Tensor f, Tensor scale, Tensor V, int m_start, int m_count, Tensor(a!) out) -> ()");
@@ -2130,6 +2572,13 @@ TORCH_LIBRARY(fused_kernel, m) {
     m.def("p_grad_hess(Tensor G, Tensor P, Tensor Qt, int m_start, int m_count, Tensor(a!) XtX, Tensor(b!) Xtz) -> ()");
     m.def("loglik(Tensor G, Tensor P, Tensor Qt, int m_start, int m_count, Tensor(a!) out) -> ()");
     m.def("em_stats(Tensor G, Tensor P, Tensor Qt, int m_start, int m_count, Tensor(a!) A, Tensor(b!) B, Tensor(c!) T, Tensor(d!) C) -> ()");
+    m.def("cv_row_counts(Tensor G, int m_start, int m_count, Tensor(a!) counts) -> ()");
+    m.def("cv_compact_non_missing_i32(Tensor G, Tensor row_offsets, int m_start, int m_count, Tensor(a!) out) -> ()");
+    m.def("cv_mask_entries(Tensor(a!) G, Tensor flat_entries, Tensor(b!) saved_values) -> ()");
+    m.def("cv_restore_entries(Tensor(a!) G, Tensor flat_entries, Tensor saved_values) -> ()");
+    m.def("cv_deviance_entries(Tensor saved_values, Tensor flat_entries, Tensor P, Tensor Q, int N, Tensor(a!) out) -> ()");
+    m.def("cv_mask_hash(Tensor(a!) G, int m_start, int m_count, int seed, int n_folds, int fold, Tensor(b!) masked_count) -> ()");
+    m.def("cv_deviance_hash(Tensor G, Tensor P, Tensor Q, int m_start, int m_count, int seed, int n_folds, int fold, Tensor(a!) out) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(fused_kernel, CUDA, m) {
@@ -2140,6 +2589,13 @@ TORCH_LIBRARY_IMPL(fused_kernel, CUDA, m) {
     m.impl("p_grad_hess", TORCH_FN(p_grad_hess));
     m.impl("loglik", TORCH_FN(loglik));
     m.impl("em_stats", TORCH_FN(em_stats));
+    m.impl("cv_row_counts", TORCH_FN(cv_row_counts));
+    m.impl("cv_compact_non_missing_i32", TORCH_FN(cv_compact_non_missing_i32));
+    m.impl("cv_mask_entries", TORCH_FN(cv_mask_entries));
+    m.impl("cv_restore_entries", TORCH_FN(cv_restore_entries));
+    m.impl("cv_deviance_entries", TORCH_FN(cv_deviance_entries));
+    m.impl("cv_mask_hash", TORCH_FN(cv_mask_hash));
+    m.impl("cv_deviance_hash", TORCH_FN(cv_deviance_hash));
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

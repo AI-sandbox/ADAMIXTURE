@@ -245,7 +245,8 @@ def compute_grad_hess_P_gpu(G: torch.Tensor, Q: torch.Tensor, P: torch.Tensor,
 def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, max_iter: int,
                                 K: int, M: int, N: int, tol: float, Q_hist: int,
                                 patience: int, device: torch.device, chunk_size: int,
-                                threads_per_block: int) -> tuple[torch.Tensor, torch.Tensor]:
+                                threads_per_block: int,
+                                verbose: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Description:
     Optimizes the P and Q matrices using the original ADMIXTURE algorithm on GPU:
@@ -415,30 +416,111 @@ def _optimize_original_gpu_once(G: torch.Tensor, P: torch.Tensor, Q: torch.Tenso
         else:
             wait = 0
 
-        log.info(
-            f"    Iteration {it}, "
-            f"Log-likelihood: {ll_new:.1f}, "
-            f"Time: {time.time() - it_start:.3f}s"
-        )
+        if verbose:
+            log.info(
+                f"    Iteration {it}, "
+                f"Log-likelihood: {ll_new:.1f}, "
+                f"Time: {time.time() - it_start:.3f}s"
+            )
 
         diff = ll_new - ll_prev_iter
         if abs(diff) < tol:
-            log.info(f"    Converged at iteration {it}.")
+            if verbose:
+                log.info(f"    Converged at iteration {it}.")
             break
         if wait >= patience:
-            log.info(f"    Converged at iteration {it} after {wait} iterations without improvement.")
+            if verbose:
+                log.info(f"    Converged at iteration {it} after {wait} iterations without improvement.")
             break
 
         ll_prev_iter = ll_new
 
-    log.info(f"\n    Final log-likelihood: {ll_best:.1f}")
+    if verbose:
+        log.info(f"\n    Final log-likelihood: {ll_best:.1f}")
     return P_best, Q_best
+
+
+def polish_sqp_qn_gpu(
+    G: torch.Tensor | np.ndarray,
+    P_init: torch.Tensor | np.ndarray,
+    Q_init: torch.Tensor | np.ndarray,
+    M: int,
+    N: int,
+    K: int,
+    device: torch.device,
+    chunk_size: int,
+    threads_per_block: int,
+    n_iters: int = 5,
+    Q_hist: int = 3,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Polishes a cross-validation fold on GPU (CUDA or MPS) with the same SQP + ZAL
+    quasi-Newton optimizer as the main GPU BR-QN run. Early stopping is disabled
+    so every fold receives exactly ``n_iters`` iterations from its global warm start.
+    """
+    raw_dev = device.torch_device if hasattr(device, "torch_device") else device
+    dev_target = raw_dev if isinstance(raw_dev, torch.device) else torch.device(str(raw_dev))
+    if dev_target.type == "cuda" and dev_target.index is None:
+        dev_target = torch.device("cuda", torch.cuda.current_device())
+    dtype = utils.get_dtype(dev_target)
+
+    if isinstance(G, np.ndarray):
+        G_packed = np.ascontiguousarray(utils.ensure_packed(G, M), dtype=np.uint8)
+        G_tensor = torch.from_numpy(G_packed)
+        if dev_target.type == "cuda":
+            G_tensor = utils.manage_gpu_memory(
+                G_tensor,
+                dev_target,
+                M,
+                N,
+                K,
+                chunk_size,
+                "brqn",
+                Q_hist,
+                include_initialization=False,
+            )
+    elif G.size(0) == M and M > 1:
+        G_packed = np.ascontiguousarray(utils.ensure_packed(G.detach().cpu().numpy(), M), dtype=np.uint8)
+        G_tensor = torch.from_numpy(G_packed)
+        if G.device.type == "cuda":
+            G_tensor = G_tensor.to(G.device)
+    else:
+        G_tensor = G if G.is_contiguous() else G.contiguous()
+
+    P = (
+        P_init.detach().to(device=dev_target, dtype=dtype)
+        if isinstance(P_init, torch.Tensor)
+        else torch.as_tensor(P_init, dtype=dtype, device=dev_target)
+    )
+    Q = (
+        Q_init.detach().to(device=dev_target, dtype=dtype)
+        if isinstance(Q_init, torch.Tensor)
+        else torch.as_tensor(Q_init, dtype=dtype, device=dev_target)
+    )
+
+    return optimize_original_gpu(
+        G_tensor,
+        P,
+        Q,
+        max_iter=n_iters,
+        K=K,
+        M=M,
+        N=N,
+        tol=0.0,
+        Q_hist=Q_hist,
+        patience=n_iters + 1,
+        device=dev_target,
+        chunk_size=chunk_size,
+        threads_per_block=threads_per_block,
+        verbose=False,
+    )
 
 
 def optimize_original_gpu(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, max_iter: int,
                           K: int, M: int, N: int, tol: float, Q_hist: int,
                           patience: int, device: torch.device, chunk_size: int,
-                          threads_per_block: int) -> tuple[torch.Tensor, torch.Tensor]:
+                          threads_per_block: int,
+                          verbose: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Run the BR-QN GPU optimizer, retrying the full optimizer with smaller chunks on CUDA OOM.
     """
@@ -454,7 +536,7 @@ def optimize_original_gpu(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, max
                 log.warning(f"    Retrying SQP + ZAL QN with chunk_size={current_chunk_size}.")
             return _optimize_original_gpu_once(
                 G, P_attempt, Q_attempt, max_iter, K, M, N, tol, Q_hist, patience,
-                device, current_chunk_size, threads_per_block
+                device, current_chunk_size, threads_per_block, verbose=verbose
             )
         except RuntimeError as exc:
             if not utils.is_gpu_oom(exc) or current_chunk_size <= utils.MIN_GPU_CHUNK_SIZE:

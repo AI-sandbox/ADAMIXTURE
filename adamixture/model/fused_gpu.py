@@ -12,8 +12,23 @@ that the kernels read.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
+import threading
 
 import torch
+
+_cv_stream_tls = threading.local()
+
+
+@contextmanager
+def cv_stream_hash_mask(seed: int, n_folds: int, fold: int) -> Iterator[None]:
+    """Masks SplitMix64 hash-fold entries on-the-fly when streaming CPU ``G`` chunks to CUDA."""
+    prev = getattr(_cv_stream_tls, "mask", None)
+    _cv_stream_tls.mask = (int(seed), int(n_folds), int(fold))
+    try:
+        yield
+    finally:
+        _cv_stream_tls.mask = prev
 
 
 def _iter_chunks(G: torch.Tensor, M: int, chunk_size: int,
@@ -22,13 +37,20 @@ def _iter_chunks(G: torch.Tensor, M: int, chunk_size: int,
     if G.device.type == "cuda":
         yield G, 0, M
         return
+    mask_cfg = getattr(_cv_stream_tls, "mask", None)
+    masked_cnt = torch.zeros(1, dtype=torch.int64, device=device) if mask_cfg is not None else None
     rows_per_chunk = max(1, chunk_size // 4)
     n_rows = (M + 3) // 4
     for r0 in range(0, n_rows, rows_per_chunk):
         r1 = min(r0 + rows_per_chunk, n_rows)
         m0 = r0 * 4
         m1 = min(r1 * 4, M)
-        yield G[r0:r1].to(device, non_blocking=True), m0, m1 - m0
+        Gc = G[r0:r1].to(device, non_blocking=True)
+        if mask_cfg is not None:
+            torch.ops.fused_kernel.cv_mask_hash(
+                Gc, m0, m1 - m0, mask_cfg[0], mask_cfg[1], mask_cfg[2], masked_cnt
+            )
+        yield Gc, m0, m1 - m0
 
 
 def frequencies(G: torch.Tensor, M: int, chunk_size: int, device: torch.device) -> torch.Tensor:
@@ -149,3 +171,112 @@ def em_stats(G: torch.Tensor, P: torch.Tensor, Q: torch.Tensor, M: int,
     P = P.contiguous()
     for Gc, m0, mc in _iter_chunks(G, M, chunk_size, P.device):
         torch.ops.fused_kernel.em_stats(Gc, P, Qt, m0, mc, A, B, T, counts)
+
+
+def cv_row_counts(G: torch.Tensor, M: int, chunk_size: int, device: torch.device) -> torch.Tensor:
+    """Per-SNP non-missing genotype counts (int64, length M) on ``device``."""
+    counts = torch.zeros(M, dtype=torch.int64, device=device)
+    for Gc, m0, mc in _iter_chunks(G, M, chunk_size, device):
+        torch.ops.fused_kernel.cv_row_counts(Gc, m0, mc, counts)
+    return counts
+
+
+def cv_non_missing_flat_i32(
+    G: torch.Tensor,
+    row_counts: torch.Tensor,
+    n_non_missing: int,
+    M: int,
+    chunk_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Row-major ascending int32 flat indices where genotype != 3, on ``device``."""
+    out = torch.empty(n_non_missing, dtype=torch.int32, device=device)
+    if n_non_missing == 0:
+        return out
+    row_offsets = torch.cumsum(row_counts, dim=0)
+    for Gc, m0, mc in _iter_chunks(G, M, chunk_size, device):
+        torch.ops.fused_kernel.cv_compact_non_missing_i32(Gc, row_offsets, m0, mc, out)
+    return out
+
+
+def cv_mask_entries(G: torch.Tensor, flat_entries: torch.Tensor, saved_values: torch.Tensor) -> None:
+    """Atomically masks ``flat_entries`` in CUDA packed ``G`` to 3, writing original genotypes into ``saved_values``."""
+    torch.ops.fused_kernel.cv_mask_entries(G, flat_entries.contiguous(), saved_values)
+
+
+def cv_restore_entries(G: torch.Tensor, flat_entries: torch.Tensor, saved_values: torch.Tensor) -> None:
+    """Atomically restores ``saved_values`` at ``flat_entries`` in CUDA packed ``G``."""
+    torch.ops.fused_kernel.cv_restore_entries(G, flat_entries.contiguous(), saved_values.contiguous())
+
+
+def cv_deviance_entries(
+    saved_values: torch.Tensor,
+    flat_entries: torch.Tensor,
+    P: torch.Tensor,
+    Q: torch.Tensor,
+    N: int,
+) -> float:
+    """Squared binomial deviance sum over ``flat_entries`` in double precision on CUDA."""
+    if flat_entries.numel() == 0:
+        return 0.0
+    P64 = P.to(dtype=torch.float64).contiguous()
+    Q64 = Q.to(dtype=torch.float64).contiguous()
+    out = torch.zeros(1, dtype=torch.float64, device=P64.device)
+    torch.ops.fused_kernel.cv_deviance_entries(
+        saved_values.contiguous(),
+        flat_entries.contiguous(),
+        P64,
+        Q64,
+        N,
+        out,
+    )
+    return float(out.item())
+
+
+def cv_mask_hash(
+    G: torch.Tensor,
+    M: int,
+    seed: int,
+    n_folds: int,
+    fold: int,
+    chunk_size: int,
+    device: torch.device,
+) -> int:
+    """
+    Masks SplitMix64 hash-assigned entries of ``fold`` to 3 in-place (on CUDA ``G``,
+    or chunk-streamed if ``G`` lives on CPU), returning the number of masked entries.
+    """
+    masked = torch.zeros(1, dtype=torch.int64, device=device)
+    if G.device.type == "cuda":
+        torch.ops.fused_kernel.cv_mask_hash(G, 0, M, seed, n_folds, fold, masked)
+        return int(masked.item())
+
+    rows_per_chunk = max(1, chunk_size // 4)
+    n_rows = (M + 3) // 4
+    for r0 in range(0, n_rows, rows_per_chunk):
+        r1 = min(r0 + rows_per_chunk, n_rows)
+        m0 = r0 * 4
+        m1 = min(r1 * 4, M)
+        Gc = G[r0:r1].to(device, non_blocking=True)
+        torch.ops.fused_kernel.cv_mask_hash(Gc, m0, m1 - m0, seed, n_folds, fold, masked)
+        G[r0:r1].copy_(Gc.cpu())
+    return int(masked.item())
+
+
+def cv_deviance_hash(
+    G: torch.Tensor,
+    P: torch.Tensor,
+    Q: torch.Tensor,
+    M: int,
+    seed: int,
+    n_folds: int,
+    fold: int,
+    chunk_size: int,
+) -> float:
+    """Double-precision squared binomial deviance sum over SplitMix64 hash-assigned entries of ``fold``."""
+    P64 = P.to(dtype=torch.float64).contiguous()
+    Q64 = Q.to(dtype=torch.float64).contiguous()
+    out = torch.zeros(1, dtype=torch.float64, device=P64.device)
+    for Gc, m0, mc in _iter_chunks(G, M, chunk_size, P64.device):
+        torch.ops.fused_kernel.cv_deviance_hash(Gc, P64, Q64, m0, mc, seed, n_folds, fold, out)
+    return float(out.item())

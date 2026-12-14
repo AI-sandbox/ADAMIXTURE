@@ -130,7 +130,12 @@ def main(args: argparse.Namespace, t0: float) -> int:
                     plot_single_k(args, K, Q_np)
 
                 if args.cv:
-                    trained[K] = (P, Q)
+                    if len(k_values) > 1 and hasattr(P, "cpu"):
+                        trained[K] = (P.detach().cpu(), Q.detach().cpu())
+                        del P, Q
+                    else:
+                        trained[K] = (P, Q)
+                    del P_np, Q_np
                 else:
                     del P, Q, P_np, Q_np
 
@@ -217,7 +222,12 @@ def main(args: argparse.Namespace, t0: float) -> int:
                     plot_single_k(args, K, Q_np)
 
                 if args.cv:
-                    trained[K] = (P, Q)
+                    if len(k_values) > 1 and hasattr(P, "cpu"):
+                        trained[K] = (P.detach().cpu(), Q.detach().cpu())
+                        del P, Q
+                    else:
+                        trained[K] = (P, Q)
+                    del P_np, Q_np
                 else:
                     del P, Q, P_np, Q_np
 
@@ -235,31 +245,8 @@ def main(args: argparse.Namespace, t0: float) -> int:
         if args.cv and trained:
             from .cv import run_cross_validation
 
-            if device_obj.type != "cpu":
-                del G
-                gc.collect()
-                if device_obj.type == 'cuda':
-                    utils.clear_device_cache(device_obj)
-
-                previous_disable = logging.root.manager.disable
-                logging.disable(logging.CRITICAL)
-                try:
-                    G_cv, N_cv, M_cv = utils.read_data(
-                        args.data_path,
-                        packed="cpu",
-                        chunk_size=args.chunk_size,
-                        chrom_mode=args.chrom_mode,
-                        autosomes=args.autosomes,
-                        specific_chrom=getattr(args, "specific_chrom", None),
-                        verbose=False,
-                    )
-                finally:
-                    logging.disable(previous_disable)
-                if N_cv != N or M_cv != M:
-                    raise ValueError(
-                        f"CV reread shape mismatch: training data was N={N}, M={M}; "
-                        f"CV data is N={N_cv}, M={M_cv}."
-                    )
+            if device_obj.type == "cuda":
+                G_cv = G
             else:
                 G_cv = G if isinstance(G, np.ndarray) else np.ascontiguousarray(G.detach().cpu().numpy(), dtype=np.uint8)
 
@@ -267,12 +254,24 @@ def main(args: argparse.Namespace, t0: float) -> int:
                 P, Q = trained.pop(K)
                 log.info(f"\n    Running {int(args.cv)}-fold CV on genotype entries for K={K}...")
                 cv_results[K] = run_cross_validation(
-                    args, G_cv, N, M, K, P, Q, q_block=q_blocks[K],
+                    args,
+                    G_cv,
+                    N,
+                    M,
+                    K,
+                    P,
+                    Q,
+                    q_block=q_blocks[K],
+                    device=device_obj,
+                    chunk_size=int(args.chunk_size),
+                    threads_per_block=threads_per_block,
                 )
                 del P, Q
                 gc.collect()
-            del G_cv
+            del G, G_cv
             gc.collect()
+            if device_obj.type != "cpu":
+                utils.clear_device_cache(device_obj)
 
             log.info("")
             log.info("    ---- Cross-validation summary ----")
