@@ -239,10 +239,10 @@ For one default BR-QN fit (**N** = individuals, **M** = SNPs, **K** = population
 
 | Device | Approximate memory |
 |---|---|
-| CPU RAM | `N*M/4 + 8*N*K² + 96*K*(M+N)` |
+| CPU RAM | `N*M/4 + 8*N*K² + 96*K*(M+N)` *(+ `~5*N*M` with `--cv`)* |
 | CUDA GPU VRAM | `8*(M+3*N)*K² + 160*K*(M+N)` *(+ `N*M/4` when GPU-resident)* |
 
-`--cv` adds no extra GPU VRAM (only extra CPU RAM when run on CPU). Allow headroom for runtime overhead and multi-K runs.
+`--cv` adds no extra GPU VRAM. Allow headroom for runtime overhead and multi-K runs.
 
 ## Solvers
 
