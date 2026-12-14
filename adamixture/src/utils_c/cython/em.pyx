@@ -40,7 +40,6 @@ cdef extern from "blas_helper.h" nogil:
 
 
 cdef extern from "fast_cpu.h" nogil:
-    int adm_fast_available()
     size_t adm_fast_np(size_t N)
     size_t adm_fe_ws_bytes(int K)
     void adm_fe_prepare(const double* Q, size_t N, size_t Np, int K,
@@ -56,19 +55,6 @@ cdef extern from "fast_cpu.h" nogil:
         ADM_FE_TILE
         ADM_FL_TILE
         ADM_FL_KMAX
-
-_FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
-cdef bint _use_fast = (adm_fast_available() != 0) and _FAST_ENV
-
-
-cpdef bint fast_enabled():
-    return _use_fast
-
-
-cpdef void set_fast(bint enabled):
-    """Selects the fused EM kernels (default when available) or the original ones."""
-    global _use_fast
-    _use_fast = enabled and adm_fast_available() != 0
 
 
 cdef enum:
@@ -995,7 +981,7 @@ cdef int _run_em_core(
         if compute_ll and ll_out != NULL:
             ll_out[0] = 0.0
         return 0
-    if _use_fast and not count_q_bat:
+    if not count_q_bat:
         rc = _run_em_core_fast(G, P, P_out, Q, Q_out, Q_T, q_bat, inv_q_bat,
                                m_P, v_P, m_Q, v_Q, alpha, beta1, beta2, epsilon, adam_t,
                                accumulate_q_t, do_q_em, do_adam_p, do_adam_q,

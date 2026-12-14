@@ -16,26 +16,25 @@
  * computed in float64 (4 lanes), as in the original kernels, with one log per
  * product of eight likelihood factors.
  *
- * Only compiled into the AVX2 + FMA and ARM64 NEON builds; elsewhere
- * adm_fast_available() returns 0 and the original kernels are used.
+ * Compiled with native AVX2 + FMA microkernels on x86-64, ARM64 NEON
+ * microkernels on aarch64 / Apple Silicon, and portable auto-vectorisable C
+ * microkernels on non-AVX2 baseline builds.
  */
 #ifndef ADM_FAST_CPU_H
 #define ADM_FAST_CPU_H
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-#define ADM_FAST 1
 #define ADM_FAST_AVX2 1
 #define ADM_FAST_NEON 0
 #elif defined(__aarch64__) || defined(_M_ARM64)
-#define ADM_FAST 1
 #define ADM_FAST_AVX2 0
 #define ADM_FAST_NEON 1
 #else
-#define ADM_FAST 0
 #define ADM_FAST_AVX2 0
 #define ADM_FAST_NEON 0
 #endif
@@ -52,8 +51,6 @@
 #define ADM_FE_NI   ADM_FP_NI /* individuals per EM chunk (shares the P-pass kernels) */
 #define ADM_FS_TILE 32    /* SNPs per SVD tile */
 #define ADM_FS_NI   ADM_FP_NI /* max individuals per SVD chunk */
-
-static inline int adm_fast_available(void) { return ADM_FAST; }
 
 static inline size_t adm_round_up(size_t x, size_t m) { return (x + m - 1) / m * m; }
 
@@ -110,8 +107,6 @@ static void adm_fs_prepare(const float* O, size_t N, size_t Np, int kp,
         for (int k = 0; k < kp; k++)
             Ot[(size_t)k * Np + i] = (i < N) ? O[i * kp + k] : 0.0f;
 }
-
-#if ADM_FAST
 
 #if defined(_MSC_VER)
 #define ADM_FI static __forceinline
@@ -1354,7 +1349,250 @@ ADM_FI void adm_fs_decode(const uint8_t* __restrict G, size_t N, size_t j0, int 
     }
 }
 
-#endif /* ADM_FAST_AVX2 / ADM_FAST_NEON */
+#else /* Portable C microkernels (auto-vectorised on non-AVX2 / non-ARM64 builds) */
+
+ADM_FI void adm_sqp_terms_scalar(uint32_t u, float h, float om,
+                                 float* ts, float* tdz, float* t2, float* t2z)
+{
+    if (u == 3u) {
+        *ts = 0.0f; *tdz = 0.0f; *t2 = 0.0f; *t2z = 0.0f;
+        return;
+    }
+    const float g = (float)u;
+    const float tg = 2.0f - g;
+    if (h < 1e-10f) h = 1e-10f;
+    if (om < 1e-10f) om = 1e-10f;
+    const float r = 1.0f / (h * om);
+    const float a = h * r;
+    const float b = om * r;
+    const float gb = g * b;
+    const float vz = tg * a;
+    const float v2 = vz * a;
+    *tdz = gb - vz;
+    *ts = gb * b + v2;
+    *t2 = v2;
+    *t2z = vz;
+}
+
+ADM_FI void adm_fq_stage1(const int K, const uint8_t* __restrict G, size_t N, size_t nrows,
+                          size_t j0, int c, size_t ib, int nb, int nbp,
+                          const float* __restrict rec, int S, const float* __restrict Qt,
+                          float* __restrict ts, float* __restrict tdz, float* __restrict wt,
+                          float* __restrict Cf, float* __restrict Z0f)
+{
+    (void)nrows;
+    for (int r = 0; r < c; r++) {
+        const size_t j = j0 + (size_t)r;
+        const uint8_t* grow = G + (j >> 2) * N + ib;
+        const int sh = (int)((j & 3) << 1);
+        const float* pj = rec + (size_t)r * S;
+        const float* pcj = pj + K;
+        const float pb = pj[3 * K];
+        float* tsr = ts + (size_t)r * nbp;
+        float* tdr = tdz + (size_t)r * nbp;
+        float* wtr = wt + (size_t)r * nbp;
+        for (int v = 0; v < nb; v++) {
+            const uint32_t u = (uint32_t)((grow[v] >> sh) & 3u);
+            float h = 0.0f, om = 0.0f;
+            for (int k = 0; k < K; k++) {
+                const float q = Qt[(size_t)k * nbp + v];
+                h += pj[k] * q;
+                om += pcj[k] * q;
+            }
+            float vts, vtdz, vt2, vt2z;
+            adm_sqp_terms_scalar(u, h, om, &vts, &vtdz, &vt2, &vt2z);
+            const float vw = vts * pb - vt2;
+            tsr[v] = vts;
+            tdr[v] = vtdz;
+            wtr[v] = vw;
+            Cf[v] += vt2 + pb * (vw - vt2);
+            Z0f[v] += vt2z + vtdz * pb;
+        }
+        for (int v = nb; v < nbp; v++) {
+            tsr[v] = 0.0f;
+            tdr[v] = 0.0f;
+            wtr[v] = 0.0f;
+        }
+    }
+}
+
+ADM_FI void adm_mk_nn(const int R, int c, const float* __restrict coef, int ldc,
+                      const float* __restrict B, int ldb, double* __restrict out, int ldo)
+{
+    float acc[6][16];
+    for (int r = 0; r < R; r++)
+        for (int v = 0; v < 16; v++)
+            acc[r][v] = 0.0f;
+    for (int j = 0; j < c; j++) {
+        const float* bj = B + (size_t)j * ldb;
+        const float* cj = coef + (size_t)j * ldc;
+        for (int r = 0; r < R; r++) {
+            const float a = cj[r];
+            for (int v = 0; v < 16; v++)
+                acc[r][v] += a * bj[v];
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        double* o = out + (size_t)r * ldo;
+        for (int v = 0; v < 16; v++)
+            o[v] += (double)acc[r][v];
+    }
+}
+
+ADM_FI void adm_fp_stage1(const int K, const uint8_t* __restrict G, size_t N, size_t Np,
+                          size_t j0, int c, size_t i0, int n,
+                          const float* __restrict Pf, const float* __restrict Pcf,
+                          const float* __restrict Qt, float* __restrict ts, float* __restrict tdz)
+{
+    const int n_valid = (i0 < N) ? (int)((N - i0) < (size_t)n ? (N - i0) : (size_t)n) : 0;
+    for (int r = 0; r < c; r++) {
+        const size_t j = j0 + (size_t)r;
+        const uint8_t* grow = G + (j >> 2) * N + i0;
+        const int sh = (int)((j & 3) << 1);
+        const float* pj = Pf + (size_t)r * K;
+        const float* pcj = Pcf + (size_t)r * K;
+        float* tsr = ts + (size_t)r * ADM_FP_NI;
+        float* tdr = tdz + (size_t)r * ADM_FP_NI;
+        for (int v = 0; v < n_valid; v++) {
+            const uint32_t u = (uint32_t)((grow[v] >> sh) & 3u);
+            float h = 0.0f, om = 0.0f;
+            for (int k = 0; k < K; k++) {
+                const float q = Qt[(size_t)k * Np + i0 + v];
+                h += pj[k] * q;
+                om += pcj[k] * q;
+            }
+            float vts, vtdz, vt2, vt2z;
+            adm_sqp_terms_scalar(u, h, om, &vts, &vtdz, &vt2, &vt2z);
+            tsr[v] = vts;
+            tdr[v] = vtdz;
+        }
+        for (int v = n_valid; v < n; v++) {
+            tsr[v] = 0.0f;
+            tdr[v] = 0.0f;
+        }
+    }
+}
+
+static void adm_fp_stage2(int c, int rows, int n, const float* X, const float* Y, size_t ldy,
+                          double* out, int ldo)
+{
+    for (int s = 0; s < c; s++) {
+        const float* xs = X + (size_t)s * ADM_FP_NI;
+        double* os = out + (size_t)s * ldo;
+        for (int r = 0; r < rows; r++) {
+            const float* yr = Y + (size_t)r * ldy;
+            float acc = 0.0f;
+            for (int v = 0; v < n; v++)
+                acc += xs[v] * yr[v];
+            os[r] += (double)acc;
+        }
+    }
+}
+
+ADM_FI double adm_fl_kernel(const int K, const uint8_t* __restrict G, size_t N, size_t Np,
+                            const double* __restrict P, size_t j0, int c,
+                            const double* __restrict Qt4)
+{
+    (void)Np;
+    double acc = 0.0;
+    for (size_t i = 0; i < N; i++) {
+        const double* qb = Qt4 + (i >> 2) * 4 * K + (i & 3);
+        double prod = 1.0;
+        int cnt = 0;
+        for (int r = 0; r < c; r++) {
+            const size_t j = j0 + (size_t)r;
+            const uint32_t u = (uint32_t)((G[(j >> 2) * N + i] >> ((j & 3) << 1)) & 3u);
+            if (u != 3u) {
+                const double* pj = P + j * K;
+                double h = 0.0;
+                for (int k = 0; k < K; k++)
+                    h += pj[k] * qb[4 * k];
+                if (h < 1e-15) h = 1e-15;
+                else if (h > 1.0 - 1e-15) h = 1.0 - 1e-15;
+                const double om = 1.0 - h;
+                prod *= (u == 0u) ? (om * om) : ((u == 1u) ? (h * om) : (h * h));
+                if (++cnt == 8) {
+                    acc += log(prod);
+                    prod = 1.0;
+                    cnt = 0;
+                }
+            }
+        }
+        if (cnt > 0)
+            acc += log(prod);
+    }
+    return acc;
+}
+
+static void adm_log_array(const double* x, double* y, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        y[i] = log(x[i]);
+}
+
+ADM_FI void adm_fe_stage1(const int K, const uint8_t* __restrict G, size_t N, size_t Np,
+                          size_t j0, int c, size_t i0, int n,
+                          const float* __restrict Pf, const float* __restrict Pcf,
+                          const float* __restrict Qt, float* __restrict at, float* __restrict bt)
+{
+    const int n_valid = (i0 < N) ? (int)((N - i0) < (size_t)n ? (N - i0) : (size_t)n) : 0;
+    for (int r = 0; r < c; r++) {
+        const size_t j = j0 + (size_t)r;
+        const uint8_t* grow = G + (j >> 2) * N + i0;
+        const int sh = (int)((j & 3) << 1);
+        const float* pj = Pf + (size_t)r * K;
+        const float* pcj = Pcf + (size_t)r * K;
+        float* ar = at + (size_t)r * ADM_FE_NI;
+        float* br = bt + (size_t)r * ADM_FE_NI;
+        for (int v = 0; v < n_valid; v++) {
+            const uint32_t u = (uint32_t)((grow[v] >> sh) & 3u);
+            if (u == 3u) {
+                ar[v] = 0.0f;
+                br[v] = 0.0f;
+            } else {
+                float h = 0.0f, om = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    const float q = Qt[(size_t)k * Np + i0 + v];
+                    h += pj[k] * q;
+                    om += pcj[k] * q;
+                }
+                if (h < 1e-10f) h = 1e-10f;
+                if (om < 1e-10f) om = 1e-10f;
+                const float rr = 1.0f / (h * om);
+                const float g = (float)u;
+                ar[v] = g * (om * rr);
+                br[v] = (2.0f - g) * (h * rr);
+            }
+        }
+        for (int v = n_valid; v < n; v++) {
+            ar[v] = 0.0f;
+            br[v] = 0.0f;
+        }
+    }
+}
+
+ADM_FI void adm_fs_decode(const uint8_t* __restrict G, size_t N, size_t j0, int c,
+                          size_t i0, int n, const float* __restrict f,
+                          const float* __restrict w, float* __restrict X)
+{
+    const int n_valid = (i0 < N) ? (int)((N - i0) < (size_t)n ? (N - i0) : (size_t)n) : 0;
+    for (int r = 0; r < c; r++) {
+        const size_t j = j0 + (size_t)r;
+        const uint8_t* grow = G + (j >> 2) * N + i0;
+        const int sh = (int)((j & 3) << 1);
+        const float u = 2.0f * f[j];
+        const float s = w ? w[j] : 1.0f;
+        float* xr = X + (size_t)r * ADM_FS_NI;
+        for (int v = 0; v < n_valid; v++) {
+            const uint32_t g = (uint32_t)((grow[v] >> sh) & 3u);
+            xr[v] = (g == 3u) ? 0.0f : ((float)g - u) * s;
+        }
+        for (int v = n_valid; v < n; v++)
+            xr[v] = 0.0f;
+    }
+}
+
+#endif /* ADM_FAST_AVX2 / ADM_FAST_NEON / portable C */
 
 /* ------------------------------------------- shared tile & block drivers */
 
@@ -1665,248 +1903,5 @@ static void adm_fs_xtx_tile(const uint8_t* G, size_t N, size_t Np, int kp,
         adm_nn_acc(kp, c, A, kp, X, ADM_FS_NI, n, H + i0, (int)Np);
     }
 }
-
-#else /* !ADM_FAST: stubs, never called (adm_fast_available() == 0). */
-
-static inline int adm_fq_coef_stride(int K) { return 3 * K + 1 + K * (K + 1) / 2; }
-static void adm_fq_prepare(const double* P, int K, size_t j0, size_t j1, float* coef)
-{ (void)P; (void)K; (void)j0; (void)j1; (void)coef; }
-static void adm_fq_block(const uint8_t* G, size_t N, size_t M, int K, const double* P,
-                         const float* coef, const double* Q, size_t ib, int nb,
-                         double* xtx, double* xtz, void* ws)
-{ (void)G; (void)N; (void)M; (void)K; (void)P; (void)coef; (void)Q; (void)ib; (void)nb; (void)xtx; (void)xtz; (void)ws; }
-static void adm_fp_prepare(const double* Q, size_t N, size_t Np, int K, size_t i0, size_t i1,
-                           float* Qt, float* QPt)
-{ (void)Q; (void)N; (void)Np; (void)K; (void)i0; (void)i1; (void)Qt; (void)QPt; }
-static void adm_fp_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P, size_t j0,
-                        int c, const float* Qt, const float* QPt, double* Hp, double* gp, void* ws)
-{ (void)G; (void)N; (void)Np; (void)K; (void)P; (void)j0; (void)c; (void)Qt; (void)QPt; (void)Hp; (void)gp; (void)ws; }
-static void adm_fl_prepare(const double* Q, size_t N, size_t Np, int K, size_t i0, size_t i1, double* Qt)
-{ (void)Q; (void)N; (void)Np; (void)K; (void)i0; (void)i1; (void)Qt; }
-static double adm_fl_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P, size_t j0,
-                          int c, const double* Qt, void* ws)
-{ (void)G; (void)N; (void)Np; (void)K; (void)P; (void)j0; (void)c; (void)Qt; (void)ws; return 0.0; }
-static void adm_log_array(const double* x, double* y, size_t n)
-{ (void)x; (void)y; (void)n; }
-static void adm_fe_prepare(const double* Q, size_t N, size_t Np, int K, size_t i0, size_t i1, float* Qt)
-{ (void)Q; (void)N; (void)Np; (void)K; (void)i0; (void)i1; (void)Qt; }
-static void adm_fe_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P, size_t j0,
-                        int c, const float* Qt, double* A, double* B, double* T, void* ws)
-{ (void)G; (void)N; (void)Np; (void)K; (void)P; (void)j0; (void)c; (void)Qt; (void)A; (void)B; (void)T; (void)ws; }
-/* Portable tiled SVD passes (used on non-AVX2 / ARM CPUs so SVD never
- * materialises (chunk x N) float buffers on any architecture). */
-static void adm_fs_decode_scalar(const uint8_t* __restrict G, size_t N, size_t j0, int c,
-                                 size_t i0, int n, const float* __restrict f,
-                                 const float* __restrict w, float* __restrict X)
-{
-    const int n_valid = (i0 < N) ? (int)((N - i0) < (size_t)n ? (N - i0) : (size_t)n) : 0;
-    for (int r = 0; r < c; r++) {
-        const size_t j = j0 + (size_t)r;
-        const uint8_t* grow = G + (j >> 2) * N + i0;
-        const int sh = (int)((j & 3) << 1);
-        const float u = 2.0f * f[j];
-        const float s = w ? w[j] : 1.0f;
-        float* xr = X + (size_t)r * ADM_FS_NI;
-        for (int v = 0; v < n_valid; v++) {
-            const uint32_t g = (uint32_t)((grow[v] >> sh) & 3u);
-            xr[v] = (g == 3u) ? 0.0f : ((float)g - u) * s;
-        }
-        for (int v = n_valid; v < n; v++) xr[v] = 0.0f;
-    }
-}
-
-static void adm_fs_xo_tile(const uint8_t* G, size_t N, size_t Np, int kp, const float* f,
-                           const float* w, size_t j0, int c, const float* Ot, float* out, void* ws)
-{
-    float* X = (float*)adm_align64(ws);
-    double* pd = (double*)adm_align64(X + (size_t)ADM_FS_TILE * ADM_FS_NI);
-    memset(pd, 0, (size_t)c * kp * sizeof(double));
-    for (size_t i0 = 0; i0 < Np; i0 += ADM_FS_NI) {
-        const int n = (int)((Np - i0) < ADM_FS_NI ? (Np - i0) : ADM_FS_NI);
-        adm_fs_decode_scalar(G, N, j0, c, i0, n, f, w, X);
-        for (int r = 0; r < c; r++) {
-            const float* xr = X + (size_t)r * ADM_FS_NI;
-            double* pr = pd + (size_t)r * kp;
-            for (int k = 0; k < kp; k++) {
-                const float* ok = Ot + (size_t)k * Np + i0;
-                float s = 0.0f;
-                for (int v = 0; v < n; v++) s += xr[v] * ok[v];
-                pr[k] += (double)s;
-            }
-        }
-    }
-    for (int r = 0; r < c; r++)
-        for (int k = 0; k < kp; k++)
-            out[(j0 + (size_t)r) * kp + k] = (float)pd[(size_t)r * kp + k];
-}
-
-static void adm_fs_xtp_block(const uint8_t* G, size_t N, size_t M, int kp, const float* f,
-                             const float* w, const float* Pin, size_t i0, int nb, float* out, void* ws)
-{
-    float* X = (float*)adm_align64(ws);
-    double* T = (double*)adm_align64(X + (size_t)ADM_FS_TILE * ADM_FS_NI);
-    float acc0[ADM_FS_NI], acc1[ADM_FS_NI], acc2[ADM_FS_NI], acc3[ADM_FS_NI];
-    memset(T, 0, (size_t)kp * nb * sizeof(double));
-    for (size_t j0 = 0; j0 < M; j0 += ADM_FS_TILE) {
-        const int c = (int)((M - j0) < ADM_FS_TILE ? (M - j0) : ADM_FS_TILE);
-        adm_fs_decode_scalar(G, N, j0, c, i0, nb, f, w, X);
-        int k = 0;
-        for (; k + 4 <= kp; k += 4) {
-            memset(acc0, 0, (size_t)nb * sizeof(float));
-            memset(acc1, 0, (size_t)nb * sizeof(float));
-            memset(acc2, 0, (size_t)nb * sizeof(float));
-            memset(acc3, 0, (size_t)nb * sizeof(float));
-            for (int r = 0; r < c; r++) {
-                const float* pr = Pin + (j0 + (size_t)r) * kp + k;
-                const float p0 = pr[0], p1 = pr[1], p2 = pr[2], p3 = pr[3];
-                const float* xr = X + (size_t)r * ADM_FS_NI;
-                for (int v = 0; v < nb; v++) {
-                    const float xv = xr[v];
-                    acc0[v] += p0 * xv;
-                    acc1[v] += p1 * xv;
-                    acc2[v] += p2 * xv;
-                    acc3[v] += p3 * xv;
-                }
-            }
-            double* t0 = T + (size_t)(k + 0) * nb;
-            double* t1 = T + (size_t)(k + 1) * nb;
-            double* t2 = T + (size_t)(k + 2) * nb;
-            double* t3 = T + (size_t)(k + 3) * nb;
-            for (int v = 0; v < nb; v++) {
-                t0[v] += (double)acc0[v];
-                t1[v] += (double)acc1[v];
-                t2[v] += (double)acc2[v];
-                t3[v] += (double)acc3[v];
-            }
-        }
-        for (; k < kp; k++) {
-            memset(acc0, 0, (size_t)nb * sizeof(float));
-            for (int r = 0; r < c; r++) {
-                const float p0 = Pin[(j0 + (size_t)r) * kp + k];
-                const float* xr = X + (size_t)r * ADM_FS_NI;
-                for (int v = 0; v < nb; v++) acc0[v] += p0 * xr[v];
-            }
-            double* t0 = T + (size_t)k * nb;
-            for (int v = 0; v < nb; v++) t0[v] += (double)acc0[v];
-        }
-    }
-    for (int v = 0; v < nb && i0 + (size_t)v < N; v++)
-        for (int k = 0; k < kp; k++)
-            out[(i0 + (size_t)v) * kp + k] = (float)T[(size_t)k * nb + v];
-}
-
-static void adm_fs_xtx_tile(const uint8_t* G, size_t N, size_t Np, int kp,
-                            const float* f, const float* w, size_t j0, int c,
-                            const float* Ot, double* H, void* ws)
-{
-    float* X = (float*)adm_align64(ws);
-    double* pd = (double*)adm_align64(X + (size_t)ADM_FS_TILE * ADM_FS_NI);
-    float* A = (float*)adm_align64(pd + (size_t)ADM_FS_TILE * kp);
-    float acc0[ADM_FS_NI], acc1[ADM_FS_NI], acc2[ADM_FS_NI], acc3[ADM_FS_NI];
-    memset(pd, 0, (size_t)c * kp * sizeof(double));
-    for (size_t i0 = 0; i0 < Np; i0 += ADM_FS_NI) {
-        const int n = (int)((Np - i0) < ADM_FS_NI ? (Np - i0) : ADM_FS_NI);
-        adm_fs_decode_scalar(G, N, j0, c, i0, n, f, w, X);
-        for (int r = 0; r < c; r++) {
-            const float* xr = X + (size_t)r * ADM_FS_NI;
-            double* pr = pd + (size_t)r * kp;
-            for (int k = 0; k < kp; k++) {
-                const float* ok = Ot + (size_t)k * Np + i0;
-                float s = 0.0f;
-                for (int v = 0; v < n; v++) s += xr[v] * ok[v];
-                pr[k] += (double)s;
-            }
-        }
-        if (Np <= ADM_FS_NI) {
-            for (int r = 0; r < c * kp; r++) A[r] = (float)pd[r];
-            int k = 0;
-            for (; k + 4 <= kp; k += 4) {
-                memset(acc0, 0, (size_t)n * sizeof(float));
-                memset(acc1, 0, (size_t)n * sizeof(float));
-                memset(acc2, 0, (size_t)n * sizeof(float));
-                memset(acc3, 0, (size_t)n * sizeof(float));
-                for (int r = 0; r < c; r++) {
-                    const float* ar = A + (size_t)r * kp + k;
-                    const float a0 = ar[0], a1 = ar[1], a2 = ar[2], a3 = ar[3];
-                    const float* xr = X + (size_t)r * ADM_FS_NI;
-                    for (int v = 0; v < n; v++) {
-                        const float xv = xr[v];
-                        acc0[v] += a0 * xv;
-                        acc1[v] += a1 * xv;
-                        acc2[v] += a2 * xv;
-                        acc3[v] += a3 * xv;
-                    }
-                }
-                double* h0 = H + (size_t)(k + 0) * Np;
-                double* h1 = H + (size_t)(k + 1) * Np;
-                double* h2 = H + (size_t)(k + 2) * Np;
-                double* h3 = H + (size_t)(k + 3) * Np;
-                for (int v = 0; v < n; v++) {
-                    h0[v] += (double)acc0[v];
-                    h1[v] += (double)acc1[v];
-                    h2[v] += (double)acc2[v];
-                    h3[v] += (double)acc3[v];
-                }
-            }
-            for (; k < kp; k++) {
-                memset(acc0, 0, (size_t)n * sizeof(float));
-                for (int r = 0; r < c; r++) {
-                    const float a0 = A[(size_t)r * kp + k];
-                    const float* xr = X + (size_t)r * ADM_FS_NI;
-                    for (int v = 0; v < n; v++) acc0[v] += a0 * xr[v];
-                }
-                double* h0 = H + (size_t)k * Np;
-                for (int v = 0; v < n; v++) h0[v] += (double)acc0[v];
-            }
-            return;
-        }
-    }
-    for (int r = 0; r < c * kp; r++) A[r] = (float)pd[r];
-    for (size_t i0 = 0; i0 < Np; i0 += ADM_FS_NI) {
-        const int n = (int)((Np - i0) < ADM_FS_NI ? (Np - i0) : ADM_FS_NI);
-        adm_fs_decode_scalar(G, N, j0, c, i0, n, f, w, X);
-        int k = 0;
-        for (; k + 4 <= kp; k += 4) {
-            memset(acc0, 0, (size_t)n * sizeof(float));
-            memset(acc1, 0, (size_t)n * sizeof(float));
-            memset(acc2, 0, (size_t)n * sizeof(float));
-            memset(acc3, 0, (size_t)n * sizeof(float));
-            for (int r = 0; r < c; r++) {
-                const float* ar = A + (size_t)r * kp + k;
-                const float a0 = ar[0], a1 = ar[1], a2 = ar[2], a3 = ar[3];
-                const float* xr = X + (size_t)r * ADM_FS_NI;
-                for (int v = 0; v < n; v++) {
-                    const float xv = xr[v];
-                    acc0[v] += a0 * xv;
-                    acc1[v] += a1 * xv;
-                    acc2[v] += a2 * xv;
-                    acc3[v] += a3 * xv;
-                }
-            }
-            double* h0 = H + (size_t)(k + 0) * Np + i0;
-            double* h1 = H + (size_t)(k + 1) * Np + i0;
-            double* h2 = H + (size_t)(k + 2) * Np + i0;
-            double* h3 = H + (size_t)(k + 3) * Np + i0;
-            for (int v = 0; v < n; v++) {
-                h0[v] += (double)acc0[v];
-                h1[v] += (double)acc1[v];
-                h2[v] += (double)acc2[v];
-                h3[v] += (double)acc3[v];
-            }
-        }
-        for (; k < kp; k++) {
-            memset(acc0, 0, (size_t)n * sizeof(float));
-            for (int r = 0; r < c; r++) {
-                const float a0 = A[(size_t)r * kp + k];
-                const float* xr = X + (size_t)r * ADM_FS_NI;
-                for (int v = 0; v < n; v++) acc0[v] += a0 * xr[v];
-            }
-            double* h0 = H + (size_t)k * Np + i0;
-            for (int v = 0; v < n; v++) h0[v] += (double)acc0[v];
-        }
-    }
-}
-
-#endif /* ADM_FAST */
 
 #endif /* ADM_FAST_CPU_H */

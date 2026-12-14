@@ -18,23 +18,8 @@ cdef extern from "blas_helper.h" nogil:
                       const double* B, int ldb,
                       double beta, double* C, int ldc)
 
-# The fused ALS half-steps are plain C (no AVX2 needed), so they are on for every
-# build unless ADAMIXTURE_CPU_FAST=0.
-_FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
-cdef bint _use_fast = _FAST_ENV
-
 cdef enum:
     ALS_MAX_TILE = 256
-
-
-cpdef bint fast_enabled():
-    return _use_fast
-
-
-cpdef void set_fast(bint enabled):
-    """Selects the fused ALS half-steps (default) or the original NumPy loop."""
-    global _use_fast
-    _use_fast = enabled
 
 
 cdef inline int _als_tile_size(int rows, int n_threads) noexcept nogil:

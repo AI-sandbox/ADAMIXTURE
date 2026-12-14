@@ -26,7 +26,6 @@ cdef extern from "blas_helper.h" nogil:
 
 
 cdef extern from "fast_cpu.h" nogil:
-    int adm_fast_available()
     size_t adm_fast_np(size_t N)
     size_t adm_fl_ws_bytes()
     void adm_fl_prepare(const double* Q, size_t N, size_t Np, int K,
@@ -62,29 +61,9 @@ cdef extern from "fast_io.h" nogil:
     int adm_io_format_rows_fast9(const double* chunk_mat, size_t r0, size_t r1, size_t K, char* chunk_out)
     int adm_io_format_rows_var(const double* chunk_mat, size_t r0, size_t r1, size_t K, adm_io_buf_t* out)
 
-_FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
-cdef bint _use_fast = (adm_fast_available() != 0) and _FAST_ENV
-
-
-cpdef bint fast_available():
-    """True when the fused AVX2 kernels were compiled into this build."""
-    return adm_fast_available() != 0
-
-
-cpdef bint fast_enabled():
-    return _use_fast
-
-
-cpdef void set_fast(bint enabled):
-    """Selects the fused kernels (default when available) or the original ones."""
-    global _use_fast
-    _use_fast = enabled and adm_fast_available() != 0
-
 
 def log_array(double[::1] x):
     """Vectorised log used by the fused log-likelihood (accuracy tests)."""
-    if not adm_fast_available():
-        raise RuntimeError("fused kernels not available in this build")
     out = np.empty(x.shape[0], dtype=np.float64)
     cdef double[::1] y = out
     if x.shape[0] >= 4:
@@ -131,35 +110,6 @@ cdef double _ll_packed_fast(const uint8_t* G, size_t M, size_t N, const double* 
         free(ws)
     free(Qt)
     return ll
-
-# Row-wise genotype reconstruction and log-likelihood (fused)
-cdef inline double _row_loglike(const uint8_t* g_row, const double* p, const double* Q, Py_ssize_t N, Py_ssize_t K) noexcept nogil:
-    cdef:
-        Py_ssize_t i, k
-        uint8_t g_val
-        double row_ll = 0.0, r
-        const double *q
-
-    for i in range(N):
-        g_val = g_row[i]
-        if g_val == 3:
-            continue
-        q = &Q[i * K]
-        r = 0.0
-        for k in range(K):
-            r += p[k] * q[k]
-        if r < 1e-15:
-            r = 1e-15
-        elif r > 1.0 - 1e-15:
-            r = 1.0 - 1e-15
-
-        if g_val == 0:
-            row_ll += 2.0 * log(1.0 - r)
-        elif g_val == 1:
-            row_ll += log(r * (1.0 - r))
-        else:
-            row_ll += 2.0 * log(r)
-    return row_ll
 
 cdef enum:
     LL_CHUNK = 256
@@ -220,22 +170,6 @@ cdef double _row_loglike_t(const uint8_t* g_row, const double* p, const double* 
         if n > LL_CHUNK:
             n = LL_CHUNK
         row_ll += _chunk_loglike_t(g_row + i0, p, Qt, i0, n, N, K, r_buf)
-        i0 = i0 + n
-    return row_ll
-
-cdef double _row_loglike_packed_t(const uint8_t* packed_row, uint8_t shift, const double* p,
-                                  const double* Qt, Py_ssize_t N, Py_ssize_t K,
-                                  double* r_buf, uint8_t* g_buf) noexcept nogil:
-    cdef:
-        Py_ssize_t i0 = 0, n, li
-        double row_ll = 0.0
-    while i0 < N:
-        n = N - i0
-        if n > LL_CHUNK:
-            n = LL_CHUNK
-        for li in range(n):
-            g_buf[li] = (packed_row[i0 + li] >> shift) & 0x03
-        row_ll += _chunk_loglike_t(g_buf, p, Qt, i0, n, N, K, r_buf)
         i0 = i0 + n
     return row_ll
 
@@ -395,7 +329,7 @@ cpdef double loglikelihood_packed(uintptr_t G_ptr, size_t M, size_t N, double[:,
 
     if M == 0 or N == 0 or K == 0:
         return 0.0
-    if _use_fast and K <= ADM_FL_KMAX:
+    if K <= ADM_FL_KMAX:
         with nogil:
             ll = _ll_packed_fast(G, M, N, &P[0, 0], &Q[0, 0], <int>K, err_ptr)
         if alloc_err:
@@ -716,78 +650,6 @@ cpdef unpack_block(const uint8_t[:, ::1] G, Py_ssize_t start, Py_ssize_t end):
         for col in range(N):
             block[row, col] = (source[col] >> shift) & 3
     return output
-
-
-# Decompress and center chunk for SVD
-cpdef void decompress_block(const uint8_t[:, ::1] G, float[:, ::1] data_block, const float[::1] freq, const Py_ssize_t offset) noexcept nogil:
-    """
-    Description:
-    Decompresses a block of genotypes from uint8 to float32 and centers them by subtracting 2*freq.
-    Used for randomized SVD computations.
-
-    Args:
-        G (const uint8_t[:, ::1]): Source genotype matrix (SNPs x samples).
-        data_block (float[:, ::1]): Output buffer for decompressed/centered block (chunk_size x samples).
-        freq (const float[::1]): Allele frequencies for the SNPs in the chunk.
-        offset (const Py_ssize_t): Starting SNP index for this block in the full matrix G.
-
-    Returns:
-        None
-    """
-    cdef:
-        Py_ssize_t nr = data_block.shape[0]
-        Py_ssize_t nc = data_block.shape[1]
-        Py_ssize_t i, j, l
-        const uint8_t *gr
-        float val, u
-        float *ptr
-    for j in prange(nr, schedule='static'):
-        l = offset + j
-        u = 2.0 * freq[l]
-        gr = &G[l >> 2, 0]
-        ptr = &data_block[j, 0]
-        for i in range(nc):
-            if ((gr[i] >> ((l & 3) << 1)) & 3) != 3: # missing
-                val = <float>((gr[i] >> ((l & 3) << 1)) & 3) - u
-                ptr[i] = val
-            else:
-                ptr[i] = 0.0
-
-# Decompress, center and scale chunk for SVD
-cpdef void decompress_block_scaled(const uint8_t[:, ::1] G, float[:, ::1] data_block, const float[::1] freq,
-                                   const float[::1] scale, const Py_ssize_t offset) noexcept nogil:
-    """
-    Description:
-    Same as decompress_block, but multiplies each SNP row by scale[SNP] in the same pass.
-
-    Args:
-        G (const uint8_t[:, ::1]): Source genotype matrix (SNPs x samples).
-        data_block (float[:, ::1]): Output buffer for decompressed/centered block (chunk_size x samples).
-        freq (const float[::1]): Allele frequencies for the SNPs in the chunk.
-        scale (const float[::1]): Per-SNP weights.
-        offset (const Py_ssize_t): Starting SNP index for this block in the full matrix G.
-
-    Returns:
-        None
-    """
-    cdef:
-        Py_ssize_t nr = data_block.shape[0]
-        Py_ssize_t nc = data_block.shape[1]
-        Py_ssize_t i, j, l
-        const uint8_t *gr
-        float u, s
-        float *ptr
-    for j in prange(nr, schedule='static'):
-        l = offset + j
-        u = 2.0 * freq[l]
-        s = scale[l]
-        gr = &G[l >> 2, 0]
-        ptr = &data_block[j, 0]
-        for i in range(nc):
-            if ((gr[i] >> ((l & 3) << 1)) & 3) != 3: # missing
-                ptr[i] = (<float>((gr[i] >> ((l & 3) << 1)) & 3) - u) * s
-            else:
-                ptr[i] = 0.0
 
 
 # Fused SVD passes (genotypes decoded tile by tile, never materialised)
