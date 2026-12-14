@@ -235,15 +235,14 @@ Key arguments:
 
 ## Memory requirements
 
-For one default BR-QN fit, let **N** = individuals, **M** = SNPs, and **K** = populations.
-Rough working-memory estimates in **bytes** are:
+For one default BR-QN fit (**N** = individuals, **M** = SNPs, **K** = populations), rough working memory in **bytes** (divide by `2^30` for GiB):
 
 | Device | Approximate memory |
 |---|---|
 | CPU RAM | `N*M/4 + 8*N*K² + 96*K*(M+N)` |
 | CUDA GPU VRAM | `8*(M+3*N)*K² + 160*K*(M+N)` *(+ `N*M/4` when GPU-resident)* |
 
-Divide by `2^30` for GiB and allow headroom for runtime overhead and multi-K runs. With `--cv` (`F` folds, default `5`), CUDA GPU VRAM peak is unchanged (an `N*M/4` backup is kept in host RAM when GPU-resident), whereas CPU `--cv` buffers held-out fold indices (`~(4 + 5/F)*N*M` bytes, or `~(9/F)*N*M` bytes in streaming mode above `2.1B` genotypes). Apple MPS uses shared memory and mostly FP32 buffers, so the CUDA estimate does not directly apply.
+`--cv` adds no extra GPU VRAM (only extra CPU RAM when run on CPU). Allow headroom for runtime overhead and multi-K runs.
 
 ## Solvers
 
