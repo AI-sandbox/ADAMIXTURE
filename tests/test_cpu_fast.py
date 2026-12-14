@@ -8,7 +8,7 @@ from adamixture.src import utils
 from adamixture.src.utils_c import bvls, em, sqp, tools
 
 fast_available = pytest.mark.skipif(
-    not tools.fast_available(), reason="fused CPU kernels need an AVX2 + FMA build"
+    not tools.fast_available(), reason="fused CPU kernels need an AVX2 + FMA or ARM64 NEON build"
 )
 
 SHAPES = [(1, 1, 2), (37, 19, 3), (133, 61, 5), (70, 300, 9)]
@@ -193,3 +193,58 @@ def test_als_steps_match_numpy() -> None:
     np.testing.assert_allclose(QtQ, Qx_ref.T @ Qx_ref, rtol=1e-12, atol=1e-10)
     np.testing.assert_allclose(VtQ, Va.T @ Qx_ref, rtol=1e-12, atol=1e-10)
     assert rmse == pytest.approx(np.sqrt(np.mean((Qn_ref - Q) ** 2)), rel=1e-12)
+
+
+@fast_available
+def test_fused_log_array_matches_exact() -> None:
+    x = np.concatenate([
+        np.exp(np.linspace(-600.0, 600.0, 2048)),
+        np.linspace(1e-15, 2.0, 1024),
+    ])
+    got = tools.log_array(x)
+    ref = np.log(x)
+    np.testing.assert_allclose(got, ref, rtol=1e-15, atol=1e-15)
+
+
+@pytest.mark.parametrize("K,lower,upper", [(25, 0.0, 1.0), (25, 0.1, 0.85), (40, 0.0, 1.0)])
+def test_high_k_bvls_and_nnls_satisfy_kkt(K: int, lower: float, upper: float) -> None:
+    rng = np.random.default_rng(100 + K)
+    # Near-collinear ancestry covariance to exercise active-set stalls and Murty anti-cycling at K > 20.
+    Qm = rng.dirichlet([0.5] * K, K + 5)
+    Qm[:, -4:] = Qm[:, :4] + 1e-4 * rng.standard_normal((K + 5, 4))
+    A = np.ascontiguousarray(Qm.T @ Qm + 1e-6 * np.eye(K))
+    M = 600
+    X_true = rng.uniform(-0.5, 1.5, (M, K))
+    B = np.ascontiguousarray(X_true @ A + 0.02 * rng.standard_normal((M, K)))
+
+    X_bvls = np.empty((M, K))
+    bvls.batch_bvls_bpp(A, B, X_bvls, lower, upper)
+    assert np.all(X_bvls >= lower - 1e-8) and np.all(X_bvls <= upper + 1e-8)
+    grad_b = X_bvls @ A - B
+    at_lo = X_bvls <= lower + 1e-7
+    at_hi = X_bvls >= upper - 1e-7
+    free_b = ~(at_lo | at_hi)
+    assert np.all(grad_b[at_lo] >= -1e-6)
+    assert np.all(grad_b[at_hi] <= 1e-6)
+    if np.any(free_b):
+        assert np.max(np.abs(grad_b[free_b])) < 1e-6
+
+    X_nnls = np.empty((M, K))
+    bvls.batch_nnls_bpp(A, B, X_nnls)
+    assert np.all(X_nnls >= -1e-8)
+    grad_n = X_nnls @ A - B
+    at_zero = X_nnls <= 1e-7
+    free_n = ~at_zero
+    assert np.all(grad_n[at_zero] >= -1e-6)
+    if np.any(free_n):
+        assert np.max(np.abs(grad_n[free_n])) < 1e-6
+
+    # Exact rank-deficient / singular covariance stays finite and within bounds.
+    A_sing = A.copy()
+    A_sing[:, -1] = A_sing[:, 0]
+    A_sing[-1, :] = A_sing[0, :]
+    X_sing = np.empty((M, K))
+    bvls.batch_bvls_bpp(A_sing, B, X_sing, lower, upper)
+    assert np.isfinite(X_sing).all()
+    assert np.all(X_sing >= lower - 1e-8) and np.all(X_sing <= upper + 1e-8)
+
