@@ -89,6 +89,7 @@ def test_qn_cannot_discard_improving_sqp_steps(monkeypatch):
     # when comparison with a previous LL of -inf would accept this candidate.
     def no_acceleration(output, x_next, x, *args):
         output[:] = x
+        return True
 
     monkeypatch.setattr(brqn, 'qn_extrapolate_ZAL', no_acceleration)
     p, q = brqn.optimize_original(G, P.copy(), Q.copy(), 1, K, M, N,
@@ -117,3 +118,35 @@ def test_qn_preprojection_damping(monkeypatch, accept_at):
     assert len(evaluated) == 1 + (accept_at or 3)
     expected = evaluated[-1] if accept_at else evaluated[0]
     np.testing.assert_allclose(np.concatenate((p.ravel(), q.ravel())), expected, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("q", [3, 80])
+def test_qn_extrapolate_zal_deterministic_and_deep_history(q):
+    # The per-thread reduction must be reproducible run to run (no shared scratch across
+    # OpenMP threads), and history depths above 64 must still produce a step.
+    from adamixture.src.utils_c.cython.br_qn import qn_extrapolate_ZAL
+    rng = np.random.default_rng(7 + q)
+    dim = 40_000
+    U = rng.standard_normal((q, dim)).astype(np.float32)
+    D = (0.5 * U + 0.05 * rng.standard_normal((q, dim))).astype(np.float32)  # U - V
+    V = (U - D).astype(np.float32)
+    U64, V64 = U.astype(np.float64), V.astype(np.float64)
+    c_true = rng.uniform(-1.0, 1.0, q)
+    x_next = rng.standard_normal(dim)
+    x = x_next + (U64 - V64).T @ c_true
+
+    A = U64 @ (U64 - V64).T
+    A[np.diag_indices(q)] += 1e-12 * np.abs(np.diag(A)).mean()
+    c_ref = np.linalg.solve(A, U64 @ (x - x_next))
+    expected = x_next - V64.T @ c_ref
+
+    outs = []
+    for _ in range(10):
+        out = np.zeros(dim)
+        ok = qn_extrapolate_ZAL(out, x_next, x, U.ravel(), V.ravel(), q, dim,
+                                np.zeros(q * (q + 1)), np.zeros(q))
+        assert ok
+        outs.append(out)
+    for out in outs[1:]:
+        np.testing.assert_array_equal(out, outs[0])
+    np.testing.assert_allclose(outs[0], expected, rtol=1e-8, atol=1e-8)

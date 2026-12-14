@@ -1635,6 +1635,17 @@ int sm_count(const torch::Tensor& t) {
 
 // Pick a SNP range per block so the 2-D grid has enough blocks, bounded so the
 // float32 per-thread partial sums stay short. Always a multiple of TILE (and 4).
+// The K > 16 gradient / Hessian path runs float32 cuBLAS GEMMs through at::mm_out, which
+// would follow torch's global TF32 switch (allow_tf32 / set_float32_matmul_precision).
+// Hold full FP32 for the duration of the call and restore the caller's setting.
+struct NoTF32Guard {
+    bool prev;
+    NoTF32Guard() : prev(at::globalContext().allowTF32CuBLAS()) { at::globalContext().setAllowTF32CuBLAS(false); }
+    ~NoTF32Guard() { at::globalContext().setAllowTF32CuBLAS(prev); }
+    NoTF32Guard(const NoTF32Guard&) = delete;
+    NoTF32Guard& operator=(const NoTF32Guard&) = delete;
+};
+
 int64_t pick_snps_per_block(int64_t bx, int64_t m_count, int sms, int tile) {
     const int64_t target_blocks = (int64_t)sms * 16;
     int64_t by = (target_blocks + bx - 1) / bx;
@@ -1706,6 +1717,7 @@ void q_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
 #undef LAUNCH_Q
 #undef LAUNCH_Q_NI
     } else {
+        const NoTF32Guard no_tf32;
         const int Ki = (int)K;
         const int U = Ki * (Ki + 1) / 2;
         const int64_t TM = std::min<int64_t>(m_count, 1024);
@@ -1818,6 +1830,7 @@ void p_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
         FK_DISPATCH_K(K, LAUNCH_P);
 #undef LAUNCH_P
     } else {
+        const NoTF32Guard no_tf32;
         const int Ki = (int)K;
         const int U = Ki * (Ki + 1) / 2;
         int64_t max_tm = std::max<int64_t>(256, std::min<int64_t>(2048, (64LL * 1024 * 1024) / (12LL * U)));
