@@ -1,10 +1,13 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, initializedcheck=False, cdivision=True
+from cpython.buffer cimport PyBUF_READ
+from cpython.memoryview cimport PyMemoryView_FromMemory
 cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport fmax, fmin, log, sqrtf, sqrt
-from libc.stdlib cimport free, malloc
+from libc.stdlib cimport calloc, free, malloc
 from libc.stdint cimport uint8_t, uint32_t, uintptr_t, int32_t, uint64_t
 
+import os
 import numpy as np
 
 cdef extern from "blas_helper.h" nogil:
@@ -23,7 +26,6 @@ cdef extern from "blas_helper.h" nogil:
 
 
 cdef extern from "fast_cpu.h" nogil:
-    int adm_fast_available()
     size_t adm_fast_np(size_t N)
     size_t adm_fl_ws_bytes()
     void adm_fl_prepare(const double* Q, size_t N, size_t Np, int K,
@@ -37,6 +39,9 @@ cdef extern from "fast_cpu.h" nogil:
     void adm_fs_xtp_block(const uint8_t* G, size_t N, size_t M, int kp,
                           const float* f, const float* w, const float* Pin,
                           size_t i0, int nb, float* out, void* ws)
+    void adm_fs_xtx_tile(const uint8_t* G, size_t N, size_t Np, int kp,
+                         const float* f, const float* w, size_t j0, int c,
+                         const float* Ot, double* H, void* ws)
     double adm_fl_tile(const uint8_t* G, size_t N, size_t Np, int K, const double* P,
                        size_t j0, int c, const double* Qt, void* ws)
     void adm_log_array(const double* x, double* y, size_t n)
@@ -46,29 +51,19 @@ cdef extern from "fast_cpu.h" nogil:
         ADM_FS_NI
         ADM_FL_KMAX
 
-_FAST_ENV = __import__("os").environ.get("ADAMIXTURE_CPU_FAST", "1") != "0"
-cdef bint _use_fast = (adm_fast_available() != 0) and _FAST_ENV
 
-
-cpdef bint fast_available():
-    """True when the fused AVX2 kernels were compiled into this build."""
-    return adm_fast_available() != 0
-
-
-cpdef bint fast_enabled():
-    return _use_fast
-
-
-cpdef void set_fast(bint enabled):
-    """Selects the fused kernels (default when available) or the original ones."""
-    global _use_fast
-    _use_fast = enabled and adm_fast_available() != 0
+cdef extern from "fast_io.h" nogil:
+    ctypedef struct adm_io_buf_t:
+        char* data
+        size_t len
+        size_t cap
+    void adm_io_buf_free(adm_io_buf_t* b)
+    int adm_io_format_rows_fast9(const double* chunk_mat, size_t r0, size_t r1, size_t K, char* chunk_out)
+    int adm_io_format_rows_var(const double* chunk_mat, size_t r0, size_t r1, size_t K, adm_io_buf_t* out)
 
 
 def log_array(double[::1] x):
     """Vectorised log used by the fused log-likelihood (accuracy tests)."""
-    if not adm_fast_available():
-        raise RuntimeError("fused kernels not available in this build")
     out = np.empty(x.shape[0], dtype=np.float64)
     cdef double[::1] y = out
     if x.shape[0] >= 4:
@@ -115,35 +110,6 @@ cdef double _ll_packed_fast(const uint8_t* G, size_t M, size_t N, const double* 
         free(ws)
     free(Qt)
     return ll
-
-# Row-wise genotype reconstruction and log-likelihood (fused)
-cdef inline double _row_loglike(const uint8_t* g_row, const double* p, const double* Q, Py_ssize_t N, Py_ssize_t K) noexcept nogil:
-    cdef:
-        Py_ssize_t i, k
-        uint8_t g_val
-        double row_ll = 0.0, r
-        const double *q
-
-    for i in range(N):
-        g_val = g_row[i]
-        if g_val == 3:
-            continue
-        q = &Q[i * K]
-        r = 0.0
-        for k in range(K):
-            r += p[k] * q[k]
-        if r < 1e-15:
-            r = 1e-15
-        elif r > 1.0 - 1e-15:
-            r = 1.0 - 1e-15
-
-        if g_val == 0:
-            row_ll += 2.0 * log(1.0 - r)
-        elif g_val == 1:
-            row_ll += log(r * (1.0 - r))
-        else:
-            row_ll += 2.0 * log(r)
-    return row_ll
 
 cdef enum:
     LL_CHUNK = 256
@@ -204,22 +170,6 @@ cdef double _row_loglike_t(const uint8_t* g_row, const double* p, const double* 
         if n > LL_CHUNK:
             n = LL_CHUNK
         row_ll += _chunk_loglike_t(g_row + i0, p, Qt, i0, n, N, K, r_buf)
-        i0 = i0 + n
-    return row_ll
-
-cdef double _row_loglike_packed_t(const uint8_t* packed_row, uint8_t shift, const double* p,
-                                  const double* Qt, Py_ssize_t N, Py_ssize_t K,
-                                  double* r_buf, uint8_t* g_buf) noexcept nogil:
-    cdef:
-        Py_ssize_t i0 = 0, n, li
-        double row_ll = 0.0
-    while i0 < N:
-        n = N - i0
-        if n > LL_CHUNK:
-            n = LL_CHUNK
-        for li in range(n):
-            g_buf[li] = (packed_row[i0 + li] >> shift) & 0x03
-        row_ll += _chunk_loglike_t(g_buf, p, Qt, i0, n, N, K, r_buf)
         i0 = i0 + n
     return row_ll
 
@@ -379,7 +329,7 @@ cpdef double loglikelihood_packed(uintptr_t G_ptr, size_t M, size_t N, double[:,
 
     if M == 0 or N == 0 or K == 0:
         return 0.0
-    if _use_fast and K <= ADM_FL_KMAX:
+    if K <= ADM_FL_KMAX:
         with nogil:
             ll = _ll_packed_fast(G, M, N, &P[0, 0], &Q[0, 0], <int>K, err_ptr)
         if alloc_err:
@@ -441,9 +391,9 @@ cpdef void alleleFrequency(uint8_t[:, ::1] G, float[::1] f, int M, int N) noexce
     Returns:
         None
     """
-    cdef size_t x
+    cdef Py_ssize_t x
     for x in prange(M, schedule='guided'):
-        f[x] = _snp_af(&G[x, 0], N)
+        f[x] = _snp_af(&G[x, 0], <size_t>N)
 
 
 cdef inline void _af_packed_row(const uint8_t* g_row, float* f_out, Py_ssize_t valid, Py_ssize_t N) noexcept nogil:
@@ -661,7 +611,7 @@ cpdef double KL(double[:, ::1] Q1, double[:, ::1] Q2, int N, int K) noexcept nog
         double: The average divergence per sample.
     """
     cdef:
-        size_t i, k
+        Py_ssize_t i, k
         double eps = 1e-10
         double acc = 0.0
         double ai, bi, bi_pos, m
@@ -700,78 +650,6 @@ cpdef unpack_block(const uint8_t[:, ::1] G, Py_ssize_t start, Py_ssize_t end):
         for col in range(N):
             block[row, col] = (source[col] >> shift) & 3
     return output
-
-
-# Decompress and center chunk for SVD
-cpdef void decompress_block(const uint8_t[:, ::1] G, float[:, ::1] data_block, const float[::1] freq, const Py_ssize_t offset) noexcept nogil:
-    """
-    Description:
-    Decompresses a block of genotypes from uint8 to float32 and centers them by subtracting 2*freq.
-    Used for randomized SVD computations.
-
-    Args:
-        G (const uint8_t[:, ::1]): Source genotype matrix (SNPs x samples).
-        data_block (float[:, ::1]): Output buffer for decompressed/centered block (chunk_size x samples).
-        freq (const float[::1]): Allele frequencies for the SNPs in the chunk.
-        offset (const Py_ssize_t): Starting SNP index for this block in the full matrix G.
-
-    Returns:
-        None
-    """
-    cdef:
-        Py_ssize_t nr = data_block.shape[0]
-        Py_ssize_t nc = data_block.shape[1]
-        Py_ssize_t i, j, l
-        const uint8_t *gr
-        float val, u
-        float *ptr
-    for j in prange(nr, schedule='static'):
-        l = offset + j
-        u = 2.0 * freq[l]
-        gr = &G[l >> 2, 0]
-        ptr = &data_block[j, 0]
-        for i in range(nc):
-            if ((gr[i] >> ((l & 3) << 1)) & 3) != 3: # missing
-                val = <float>((gr[i] >> ((l & 3) << 1)) & 3) - u
-                ptr[i] = val
-            else:
-                ptr[i] = 0.0
-
-# Decompress, center and scale chunk for SVD
-cpdef void decompress_block_scaled(const uint8_t[:, ::1] G, float[:, ::1] data_block, const float[::1] freq,
-                                   const float[::1] scale, const Py_ssize_t offset) noexcept nogil:
-    """
-    Description:
-    Same as decompress_block, but multiplies each SNP row by scale[SNP] in the same pass.
-
-    Args:
-        G (const uint8_t[:, ::1]): Source genotype matrix (SNPs x samples).
-        data_block (float[:, ::1]): Output buffer for decompressed/centered block (chunk_size x samples).
-        freq (const float[::1]): Allele frequencies for the SNPs in the chunk.
-        scale (const float[::1]): Per-SNP weights.
-        offset (const Py_ssize_t): Starting SNP index for this block in the full matrix G.
-
-    Returns:
-        None
-    """
-    cdef:
-        Py_ssize_t nr = data_block.shape[0]
-        Py_ssize_t nc = data_block.shape[1]
-        Py_ssize_t i, j, l
-        const uint8_t *gr
-        float u, s
-        float *ptr
-    for j in prange(nr, schedule='static'):
-        l = offset + j
-        u = 2.0 * freq[l]
-        s = scale[l]
-        gr = &G[l >> 2, 0]
-        ptr = &data_block[j, 0]
-        for i in range(nc):
-            if ((gr[i] >> ((l & 3) << 1)) & 3) != 3: # missing
-                ptr[i] = (<float>((gr[i] >> ((l & 3) << 1)) & 3) - u) * s
-            else:
-                ptr[i] = 0.0
 
 
 # Fused SVD passes (genotypes decoded tile by tile, never materialised)
@@ -859,3 +737,239 @@ cpdef void svd_xtp(const uint8_t[:, ::1] G, const int M, const int N,
         free(ws)
     if err:
         raise MemoryError("svd_xtp")
+
+
+cpdef bint svd_xtx_o(const uint8_t[:, ::1] G, const int M, const int N,
+                     const float[::1] f, const float[::1] w,
+                     const float[:, ::1] O, float[:, ::1] out):
+    """
+    Fused single-pass power iteration: out = X^T (X O), avoiding the M x kp
+    intermediate buffer and keeping packed genotype tiles hot in cache.
+    Returns True if executed, or False if per-thread workspace exceeds 256 MB
+    (caller falls back to svd_xo + svd_xtp).
+    """
+    cdef:
+        int kp = <int>O.shape[1]
+        size_t Np = adm_fast_np(<size_t>N)
+        int n_threads = omp.omp_get_max_threads()
+        int n_tiles = (M + ADM_FS_TILE - 1) // ADM_FS_TILE
+        int n_prep = <int>((Np + 1023) // 1024)
+        size_t per_thread_elems = <size_t>kp * Np
+        size_t total_bytes
+        int tile, blk, c, tid, t, k, err = 0
+        int* errp = &err
+        size_t i0, i1, j0
+        Py_ssize_t i
+        const float* wp = &w[0] if w is not None else NULL
+        float* Ot
+        double* H_all
+        double* H_t
+        double acc
+        void* ws
+    if O.shape[0] != N or out.shape[0] != N or out.shape[1] != kp:
+        raise ValueError("svd_xtx_o: shape mismatch")
+    if M <= 0 or N <= 0:
+        return True
+    if n_threads < 1:
+        n_threads = 1
+    total_bytes = <size_t>n_threads * per_thread_elems * sizeof(double)
+    if total_bytes > (<size_t>256 << 20):
+        return False
+    Ot = <float*>malloc(<size_t>kp * Np * sizeof(float))
+    H_all = <double*>calloc(<size_t>n_threads * per_thread_elems, sizeof(double))
+    if Ot == NULL or H_all == NULL:
+        free(H_all)
+        free(Ot)
+        return False
+    with nogil:
+        for blk in prange(n_prep, schedule='static'):
+            i0 = <size_t>blk * 1024
+            i1 = i0 + 1024
+            if i1 > Np:
+                i1 = Np
+            adm_fs_prepare(&O[0, 0], <size_t>N, Np, kp, i0, i1, Ot)
+        with parallel():
+            tid = omp.omp_get_thread_num()
+            H_t = H_all + <size_t>tid * per_thread_elems
+            ws = malloc(adm_fs_ws_bytes(kp))
+            if ws == NULL:
+                errp[0] = 1
+            for tile in prange(n_tiles, schedule='dynamic', chunksize=2):
+                if ws != NULL:
+                    j0 = <size_t>tile * ADM_FS_TILE
+                    c = M - <int>j0
+                    if c > ADM_FS_TILE:
+                        c = ADM_FS_TILE
+                    adm_fs_xtx_tile(&G[0, 0], <size_t>N, Np, kp, &f[0], wp, j0, c,
+                                    Ot, H_t, ws)
+            free(ws)
+        if err == 0:
+            for i in prange(<Py_ssize_t>N, schedule='static'):
+                for k in range(kp):
+                    acc = 0.0
+                    for t in range(n_threads):
+                        acc = acc + H_all[<size_t>t * per_thread_elems + <size_t>k * Np + <size_t>i]
+                    out[i, k] = <float>acc
+    free(H_all)
+    free(Ot)
+    if err:
+        raise MemoryError("svd_xtx_o")
+    return True
+
+
+cdef inline void _write_raw_all(object f, const char* buf, size_t n_bytes):
+    cdef:
+        Py_ssize_t total = <Py_ssize_t>n_bytes
+        Py_ssize_t written = 0
+        Py_ssize_t nw
+        object mv, sub_mv, res
+    if total <= 0:
+        return
+    mv = PyMemoryView_FromMemory(<char*>buf, total, PyBUF_READ)
+    while written < total:
+        sub_mv = mv if written == 0 else mv[written:total]
+        res = f.write(sub_mv)
+        if res is None:
+            raise OSError("Write returned None while saving matrix")
+        nw = <Py_ssize_t>res
+        if nw <= 0:
+            raise OSError("Short write while saving matrix")
+        written += nw
+
+
+cpdef void save_matrix_f6(const double[:, ::1] mat, object path):
+    """
+    Description:
+    Writes a 2D C-contiguous float64 matrix to ``path`` in space-delimited
+    ``%.6f`` ASCII format (one row per line, newline-terminated), parallelizing
+    formatting across OpenMP threads in bounded-memory row chunks.
+
+    Args:
+        mat (const double[:, ::1]): 2D contiguous float64 matrix (rows x cols).
+        path (str | os.PathLike): Destination file path.
+    """
+    if mat is None:
+        raise ValueError("mat must not be None")
+
+    cdef:
+        Py_ssize_t n_rows = mat.shape[0]
+        Py_ssize_t n_cols = mat.shape[1]
+        int n_threads = omp.omp_get_max_threads()
+        int n_workers, tid, fast_ok, var_ok
+        size_t u_rows, u_cols, row_fast_bytes, target_buf, chunk_rows
+        size_t row_offset, c_rows, q_rows, rem_rows, u_tid, r0, r1
+        const double* mat_ptr
+        char* chunk_buf = NULL
+        uint8_t* worker_ok = NULL
+        adm_io_buf_t* t_bufs = NULL
+        Py_ssize_t nl_rem, nl_step
+        bytes nl_chunk
+
+    if n_threads < 1:
+        n_threads = 1
+
+    with open(os.fspath(path), "wb", buffering=0) as f:
+        if n_rows <= 0:
+            return
+        if n_cols <= 0:
+            nl_step = 65536 if n_rows > 65536 else n_rows
+            nl_chunk = b"\n" * nl_step
+            nl_rem = n_rows
+            while nl_rem > 0:
+                if nl_rem < nl_step:
+                    nl_chunk = b"\n" * nl_rem
+                    _write_raw_all(f, <const char*>nl_chunk, <size_t>nl_rem)
+                    break
+                _write_raw_all(f, <const char*>nl_chunk, <size_t>nl_step)
+                nl_rem -= nl_step
+            return
+
+        u_rows = <size_t>n_rows
+        u_cols = <size_t>n_cols
+        if u_cols > (<size_t>-1) // 384:
+            raise MemoryError("save_matrix_f6: column count overflow")
+        row_fast_bytes = u_cols * 9
+        target_buf = <size_t>(8 * 1024 * 1024)
+        chunk_rows = target_buf // row_fast_bytes
+        if chunk_rows < 1:
+            chunk_rows = 1
+        if chunk_rows > u_rows:
+            chunk_rows = u_rows
+
+        chunk_buf = <char*>malloc(chunk_rows * row_fast_bytes)
+        worker_ok = <uint8_t*>malloc(<size_t>n_threads * sizeof(uint8_t))
+        if chunk_buf == NULL or worker_ok == NULL:
+            free(worker_ok)
+            free(chunk_buf)
+            raise MemoryError("save_matrix_f6: out of memory allocating I/O buffer")
+
+        try:
+            row_offset = 0
+            while row_offset < u_rows:
+                c_rows = u_rows - row_offset
+                if c_rows > chunk_rows:
+                    c_rows = chunk_rows
+                mat_ptr = &mat[<Py_ssize_t>row_offset, 0]
+
+                if n_threads == 1 or c_rows == 1:
+                    with nogil:
+                        fast_ok = adm_io_format_rows_fast9(mat_ptr, 0, c_rows, u_cols, chunk_buf)
+                else:
+                    n_workers = n_threads if <size_t>n_threads <= c_rows else <int>c_rows
+                    q_rows = c_rows // <size_t>n_workers
+                    rem_rows = c_rows % <size_t>n_workers
+                    with nogil:
+                        for tid in prange(n_workers, schedule='static'):
+                            u_tid = <size_t>tid
+                            r0 = u_tid * q_rows + (u_tid if u_tid < rem_rows else rem_rows)
+                            r1 = r0 + q_rows + (1 if u_tid < rem_rows else 0)
+                            worker_ok[tid] = <uint8_t>adm_io_format_rows_fast9(
+                                mat_ptr, r0, r1, u_cols, chunk_buf
+                            )
+                    fast_ok = 1
+                    for tid in range(n_workers):
+                        if worker_ok[tid] == 0:
+                            fast_ok = 0
+                            break
+
+                if fast_ok:
+                    _write_raw_all(f, chunk_buf, c_rows * row_fast_bytes)
+                else:
+                    if t_bufs == NULL:
+                        t_bufs = <adm_io_buf_t*>calloc(<size_t>n_threads, sizeof(adm_io_buf_t))
+                        if t_bufs == NULL:
+                            raise MemoryError("save_matrix_f6: out of memory allocating fallback buffers")
+                    if n_threads == 1 or c_rows == 1:
+                        with nogil:
+                            var_ok = adm_io_format_rows_var(mat_ptr, 0, c_rows, u_cols, &t_bufs[0])
+                        if not var_ok:
+                            raise MemoryError("save_matrix_f6: out of memory formatting matrix")
+                        _write_raw_all(f, t_bufs[0].data, t_bufs[0].len)
+                    else:
+                        n_workers = n_threads if <size_t>n_threads <= c_rows else <int>c_rows
+                        q_rows = c_rows // <size_t>n_workers
+                        rem_rows = c_rows % <size_t>n_workers
+                        with nogil:
+                            for tid in prange(n_workers, schedule='static'):
+                                u_tid = <size_t>tid
+                                r0 = u_tid * q_rows + (u_tid if u_tid < rem_rows else rem_rows)
+                                r1 = r0 + q_rows + (1 if u_tid < rem_rows else 0)
+                                worker_ok[tid] = <uint8_t>adm_io_format_rows_var(
+                                    mat_ptr, r0, r1, u_cols, &t_bufs[tid]
+                                )
+                        for tid in range(n_workers):
+                            if worker_ok[tid] == 0:
+                                raise MemoryError("save_matrix_f6: out of memory formatting matrix")
+                        for tid in range(n_workers):
+                            if t_bufs[tid].len > 0:
+                                _write_raw_all(f, t_bufs[tid].data, t_bufs[tid].len)
+
+                row_offset += c_rows
+        finally:
+            if t_bufs != NULL:
+                for tid in range(n_threads):
+                    adm_io_buf_free(&t_bufs[tid])
+                free(t_bufs)
+            free(worker_ok)
+            free(chunk_buf)
+

@@ -49,8 +49,8 @@ def test_gpu_qn_cannot_discard_improving_sqp_steps(gpu_device, monkeypatch):
     assert utils.loglikelihood_cpu_chunked(G, p, q, M, 16) > initial_ll + 1.
 
 
-@pytest.mark.parametrize('accept_at', [2, None])
-def test_gpu_qn_backtracks_up_to_four_candidates(gpu_device, monkeypatch, accept_at):
+@pytest.mark.parametrize('accept_at', [1, 2, 3, None])
+def test_gpu_qn_preprojection_damping(gpu_device, monkeypatch, accept_at):
     G, P, Q, M, N, K = tensors(gpu_device)
     evaluated = []
     candidates = []
@@ -64,17 +64,21 @@ def test_gpu_qn_backtracks_up_to_four_candidates(gpu_device, monkeypatch, accept
     def score(g, p, q, *args):
         evaluated.append((p.clone(), q.clone()))
         if len(evaluated) == 1:
-            return 10.
-        return 11. if len(evaluated) - 1 == accept_at else 9.
+            return 10.0  # ll_base = ll(x_next2)
+        return 11.0 if len(evaluated) - 1 == accept_at else 9.0
 
     monkeypatch.setattr(brqn, '_mapPQ_gpu', record_projection)
     monkeypatch.setattr(utils, 'get_logl_calculator', lambda device: score)
-    monkeypatch.setattr(torch.linalg, 'solve', lambda lhs, rhs: torch.zeros_like(rhs))
-    p, q = brqn.optimize_original_gpu(G, P, Q, 1, K, M, N, 0., 3, 2, gpu_device, 16, 128)
-    assert len(candidates) == (accept_at or 4)
-    for previous, current in zip(candidates, candidates[1:]):
-        for after, before, base in zip(previous[1], current[0], evaluated[0]):
-            torch.testing.assert_close(before, (after + base) * .5)
+    monkeypatch.setattr(np.linalg, 'solve', lambda lhs, rhs: np.zeros_like(rhs))
+    p, q = brqn.optimize_original_gpu(G, P, Q, 1, K, M, N, 0.1, 3, 2, gpu_device, 16, 128)
+    assert len(candidates) == (accept_at or 3)
+    base_p, base_q = evaluated[0]
+    # Verify pre-projection linear damping toward x_next2 (scales 1.0, 0.5, 0.25)
+    for j, scale in enumerate((1.0, 0.5, 0.25)[:len(candidates)]):
+        if j == 0:
+            continue
+        for orig, cur, base in zip(candidates[0][0], candidates[j][0], (base_p, base_q)):
+            torch.testing.assert_close(cur, base + scale * (orig - base))
     expected = evaluated[-1] if accept_at else evaluated[0]
     torch.testing.assert_close(p, expected[0])
     torch.testing.assert_close(q, expected[1])

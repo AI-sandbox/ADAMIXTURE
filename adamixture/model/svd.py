@@ -23,7 +23,8 @@ def eigSVD(X: np.ndarray, k: int | None = None) -> tuple[np.ndarray, np.ndarray,
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray]: (U, S, V) matrices from SVD.
     """
-    D, V = np.linalg.eigh(X.T @ X)
+    X64 = X.astype(np.float64, copy=False)
+    D, V = np.linalg.eigh(X64.T @ X64)
     if k is not None:
         D = D[::-1][:k]
         V = np.ascontiguousarray(V[:, ::-1][:, :k])
@@ -32,8 +33,9 @@ def eigSVD(X: np.ndarray, k: int | None = None) -> tuple[np.ndarray, np.ndarray,
         V = np.ascontiguousarray(V[:, ::-1])
 
     S = np.sqrt(np.maximum(D, 0.0))
-    U = X @ (V * (1.0 / np.maximum(S, 1e-12)))
-    return U, S, V
+    U = X64 @ (V * (1.0 / np.maximum(S, 1e-12)))
+    out_dtype = X.dtype
+    return U.astype(out_dtype, copy=False), S.astype(out_dtype, copy=False), V.astype(out_dtype, copy=False)
 
 def RSVD(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
          power: int, tol: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -88,10 +90,11 @@ def RSVD(G: np.ndarray, N: int, M: int, f: np.ndarray, k: int, seed: int,
     t_power = time.time()
     singular_vals = np.zeros(k_prime, dtype=np.float32)
     for i in range(power):
-        # proj_basis is free until step 3 overwrites it: use it for X @ orth.
         orth_matrix = np.ascontiguousarray(orth_matrix, dtype=np.float32)
-        tools.svd_xo(G, M, N, f, w_patterson, orth_matrix, proj_basis)
-        tools.svd_xtp(G, M, N, f, w_patterson, proj_basis, accum_mat)
+        if not tools.svd_xtx_o(G, M, N, f, w_patterson, orth_matrix, accum_mat):
+            # Fallback when per-thread H buffer exceeds 256 MB: reuse proj_basis for X @ orth.
+            tools.svd_xo(G, M, N, f, w_patterson, orth_matrix, proj_basis)
+            tools.svd_xtp(G, M, N, f, w_patterson, proj_basis, accum_mat)
 
         accum_mat -= alpha * orth_matrix
         orth_matrix, s_vals, _ = eigSVD(accum_mat)

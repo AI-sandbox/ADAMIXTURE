@@ -28,15 +28,6 @@ def test_conversion_and_likelihood(M, N):
     np.testing.assert_array_equal(G, tools.unpack_block(packed, 0, M))
     assert packed.nbytes == ((M + 3) // 4) * N
     np.testing.assert_allclose(tools.loglikelihood(G, P, Q), tools.loglikelihood_packed(packed.ctypes.data, M, N, P, Q), rtol=1e-12)
-    f = np.full(M, .3, dtype=np.float32)
-    for start in range(M):
-        a = np.empty((M-start,N),np.float32); b = np.empty_like(a)
-        a[:] = np.where(G[start:] == 3, 0., G[start:].astype(np.float32) - 2*f[start:,None])
-        tools.decompress_block(packed,b,f,start)
-        np.testing.assert_array_equal(a,b)
-        a *= f[start:,None]
-        tools.decompress_block_scaled(packed,b,f,f,start)
-        np.testing.assert_array_equal(a,b)
 
 
 def test_both_sqp_updates_and_brqn():

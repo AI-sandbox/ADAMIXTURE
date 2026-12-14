@@ -10,20 +10,21 @@ __device__ void sweep(double* matrix_a, int sz, int k, double* tmp, bool inverse
     double piv = matrix_a[k * sz + k];
     if (piv == 0.0) return;
     double p = 1.0 / piv;
-    for (int i = 0; i < sz; ++i) {
-        tmp[i] = matrix_a[k * sz + i];
+    for (int i = 0; i < k; ++i) {
+        tmp[i] = matrix_a[i * sz + k];
         matrix_a[i * sz + k] = 0.0;
-        matrix_a[k * sz + i] = 0.0;
     }
-    if (inverse) {
-        tmp[k] = 1.0;
-    } else {
-        tmp[k] = -1.0;
+    tmp[k] = inverse ? 1.0 : -1.0;
+    matrix_a[k * sz + k] = 0.0;
+    for (int j = k + 1; j < sz; ++j) {
+        tmp[j] = matrix_a[k * sz + j];
+        matrix_a[k * sz + j] = 0.0;
     }
     for (int i = 0; i < sz; ++i) {
         double pv = p * tmp[i];
-        for (int j = 0; j < sz; ++j) {
-            matrix_a[i * sz + j] -= pv * tmp[j];
+        double* row = matrix_a + i * sz;
+        for (int j = i; j < sz; ++j) {
+            row[j] -= pv * tmp[j];
         }
     }
 }
@@ -336,18 +337,20 @@ __device__ __forceinline__ void sweep_warp(double* T, int sz, int k, double* tmp
     const double piv = T[k * sz + k];
     if (piv == 0.0) return;
     const double pinv = 1.0 / piv;
-    for (int i = lane; i < sz; i += 32) tmp[i] = T[k * sz + i];
+    for (int i = lane; i < sz; i += 32) {
+        tmp[i] = (i < k) ? T[i * sz + k] : T[k * sz + i];
+    }
     __syncwarp();
     for (int i = lane; i < sz; i += 32) {
-        T[i * sz + k] = 0.0;
-        T[k * sz + i] = 0.0;
+        if (i < k) T[i * sz + k] = 0.0;
+        else T[k * sz + i] = 0.0;
     }
     if (lane == 0) tmp[k] = inverse ? 1.0 : -1.0;
     __syncwarp();
     for (int i = lane; i < sz; i += 32) {
         const double pv = pinv * tmp[i];
         double* row = T + i * sz;
-        for (int j = 0; j < sz; ++j) row[j] -= pv * tmp[j];
+        for (int j = i; j < sz; ++j) row[j] -= pv * tmp[j];
     }
     __syncwarp();
 }
@@ -536,8 +539,8 @@ sqp_solve_p_warp_kernel(const double* __restrict__ XtX_p, const double* __restri
 
 static inline bool sqp_use_warp(int64_t K) {
     const char* v = std::getenv("ADAMIXTURE_SQP_WARP");
-    // Small K: the per-thread tableau fits in L1, and one problem per thread wins.
-    return K > 8 && K <= 32 && !(v && v[0] == '0');
+    // Small K (<= 8): per-thread tableau fits in L1; 8 < K <= 64: warp-cooperative smem.
+    return K > 8 && K <= 64 && !(v && v[0] == '0');
 }
 
 static inline unsigned sqp_warp_blocks(int64_t n, int wpb, const torch::Tensor& t) {
@@ -549,10 +552,10 @@ static inline unsigned sqp_warp_blocks(int64_t n, int wpb, const torch::Tensor& 
 }
 
 #define SQP_WARP_DISPATCH(K, MACRO)                 \
-    if (K <= 4) { MACRO(4); }                        \
-    else if (K <= 8) { MACRO(8); }                   \
-    else if (K <= 16) { MACRO(16); }                 \
-    else { MACRO(32); }
+    if (K <= 16) { MACRO(16, 4); }                   \
+    else if (K <= 32) { MACRO(32, 4); }              \
+    else if (K <= 48) { MACRO(48, 2); }              \
+    else { MACRO(64, 1); }
 
 #define SQP_DISPATCH(K, MACRO)                      if (K <= 4) { MACRO(4); }                        else if (K <= 8) { MACRO(8); }                   else if (K <= 16) { MACRO(16); }                 else if (K <= 32) { MACRO(32); }                 else if (K <= 64) { MACRO(64); }                 else { MACRO(100); }
 
@@ -576,11 +579,12 @@ torch::Tensor sqp_solve_q_cuda(
     torch::Tensor Q_next = torch::empty({N, K}, opts);
     
     if (sqp_use_warp(K)) {
-        constexpr int WPB = 4;
-        const unsigned wblocks = sqp_warp_blocks(N, WPB, Q);
-#define SQP_QW(KM) sqp_solve_q_warp_kernel<KM, WPB><<<wblocks, WPB * 32, 0, at::cuda::getCurrentCUDAStream()>>>( \
-            XtX_q.data_ptr<double>(), Xtz_q.data_ptr<double>(), Q.data_ptr<double>(),                     \
-            Q_next.data_ptr<double>(), v_kk.data_ptr<double>(), (int)N, (int)K)
+#define SQP_QW(KM, WPB) do {                                                                            \
+            const unsigned wblocks = sqp_warp_blocks(N, WPB, Q);                                        \
+            sqp_solve_q_warp_kernel<KM, WPB><<<wblocks, WPB * 32, 0, at::cuda::getCurrentCUDAStream()>>>( \
+                XtX_q.data_ptr<double>(), Xtz_q.data_ptr<double>(), Q.data_ptr<double>(),               \
+                Q_next.data_ptr<double>(), v_kk.data_ptr<double>(), (int)N, (int)K);                    \
+        } while (0)
         SQP_WARP_DISPATCH(K, SQP_QW);
 #undef SQP_QW
         return Q_next;
@@ -608,11 +612,12 @@ torch::Tensor sqp_solve_p_cuda(
     torch::Tensor P_next = torch::empty({M, K}, opts);
     
     if (sqp_use_warp(K)) {
-        constexpr int WPB = 4;
-        const unsigned wblocks = sqp_warp_blocks(M, WPB, P);
-#define SQP_PW(KM) sqp_solve_p_warp_kernel<KM, WPB><<<wblocks, WPB * 32, 0, at::cuda::getCurrentCUDAStream()>>>( \
-            XtX_p.data_ptr<double>(), Xtz_p.data_ptr<double>(), P.data_ptr<double>(),                     \
-            P_next.data_ptr<double>(), (int)M, (int)K)
+#define SQP_PW(KM, WPB) do {                                                                            \
+            const unsigned wblocks = sqp_warp_blocks(M, WPB, P);                                        \
+            sqp_solve_p_warp_kernel<KM, WPB><<<wblocks, WPB * 32, 0, at::cuda::getCurrentCUDAStream()>>>( \
+                XtX_p.data_ptr<double>(), Xtz_p.data_ptr<double>(), P.data_ptr<double>(),               \
+                P_next.data_ptr<double>(), (int)M, (int)K);                                             \
+        } while (0)
         SQP_WARP_DISPATCH(K, SQP_PW);
 #undef SQP_PW
         return P_next;

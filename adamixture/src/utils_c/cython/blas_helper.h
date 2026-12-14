@@ -98,11 +98,17 @@ typedef void (*_adm_dgemm32_fn)(int, int, int, int, int, int,
                                 double*, int);
 typedef int (*_adm_ob_get_threads_fn)(void);
 typedef void (*_adm_ob_set_threads_fn)(int);
+typedef int (*_adm_mkl_set_local_fn)(int);
 
 static _adm_dgemm64_fn _adm_dgemm64 = NULL;
 static _adm_dgemm32_fn _adm_dgemm32 = NULL;
 static _adm_ob_get_threads_fn _adm_ob_get = NULL;
 static _adm_ob_set_threads_fn _adm_ob_set = NULL;
+static _adm_mkl_set_local_fn _adm_mkl_set_local = NULL;
+static _adm_ob_get_threads_fn _adm_mkl_get = NULL;
+static _adm_ob_set_threads_fn _adm_mkl_set = NULL;
+static _adm_ob_get_threads_fn _adm_flexi_get = NULL;
+static _adm_ob_set_threads_fn _adm_flexi_set = NULL;
 static int _adm_blas_init = 0;
 #endif
 
@@ -137,6 +143,21 @@ static inline void _adm_try_handle(void* h) {
     if (!_adm_ob_set) {
         _adm_ob_set = (_adm_ob_set_threads_fn)dlsym(h, "openblas_set_num_threads");
     }
+    if (!_adm_mkl_set_local) {
+        _adm_mkl_set_local = (_adm_mkl_set_local_fn)dlsym(h, "MKL_Set_Num_Threads_Local");
+    }
+    if (!_adm_mkl_get) {
+        _adm_mkl_get = (_adm_ob_get_threads_fn)dlsym(h, "MKL_Get_Max_Threads");
+    }
+    if (!_adm_mkl_set) {
+        _adm_mkl_set = (_adm_ob_set_threads_fn)dlsym(h, "MKL_Set_Num_Threads");
+    }
+    if (!_adm_flexi_get) {
+        _adm_flexi_get = (_adm_ob_get_threads_fn)dlsym(h, "flexiblas_get_num_threads");
+    }
+    if (!_adm_flexi_set) {
+        _adm_flexi_set = (_adm_ob_set_threads_fn)dlsym(h, "flexiblas_set_num_threads");
+    }
 }
 
 static int _adm_find_blas_cb(struct dl_phdr_info* info, size_t size, void* data) {
@@ -144,7 +165,7 @@ static int _adm_find_blas_cb(struct dl_phdr_info* info, size_t size, void* data)
     (void)data;
     const char* name = info->dlpi_name;
     if (!name || !name[0]) return 0;
-    if (!strstr(name, "openblas") && !strstr(name, "blas") && !strstr(name, "mkl")) {
+    if (!strstr(name, "openblas") && !strstr(name, "blas") && !strstr(name, "mkl") && !strstr(name, "flexi")) {
         return 0;
     }
     void* h = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
@@ -202,6 +223,15 @@ static inline void _adm_try_win_module(HMODULE h) {
     if (!_adm_ob_set) {
         _adm_ob_set = (_adm_ob_set_threads_fn)(void*)GetProcAddress(h, "openblas_set_num_threads");
     }
+    if (!_adm_mkl_set_local) {
+        _adm_mkl_set_local = (_adm_mkl_set_local_fn)(void*)GetProcAddress(h, "MKL_Set_Num_Threads_Local");
+    }
+    if (!_adm_mkl_get) {
+        _adm_mkl_get = (_adm_ob_get_threads_fn)(void*)GetProcAddress(h, "MKL_Get_Max_Threads");
+    }
+    if (!_adm_mkl_set) {
+        _adm_mkl_set = (_adm_ob_set_threads_fn)(void*)GetProcAddress(h, "MKL_Set_Num_Threads");
+    }
 }
 
 static inline void _adm_init_blas_syms(void) {
@@ -231,16 +261,42 @@ static inline int adm_blas_has_dgemm(void) {
 
 static inline int adm_blas_begin_single_thread(void) {
     _adm_init_blas_syms();
-    int prev = _adm_ob_get ? _adm_ob_get() : -1;
     if (_adm_ob_set) {
+        int prev = _adm_ob_get ? _adm_ob_get() : -1;
         _adm_ob_set(1);
+        return prev;
     }
-    return prev;
+    if (_adm_mkl_set_local) {
+        return _adm_mkl_set_local(1);
+    }
+    if (_adm_mkl_set) {
+        int prev = _adm_mkl_get ? _adm_mkl_get() : -1;
+        _adm_mkl_set(1);
+        return prev;
+    }
+    if (_adm_flexi_set) {
+        int prev = _adm_flexi_get ? _adm_flexi_get() : -1;
+        _adm_flexi_set(1);
+        return prev;
+    }
+    return -1;
 }
 
 static inline void adm_blas_end_single_thread(int prev) {
-    if (prev > 0 && _adm_ob_set) {
-        _adm_ob_set(prev);
+    if (_adm_ob_set) {
+        if (prev > 0) _adm_ob_set(prev);
+        return;
+    }
+    if (_adm_mkl_set_local) {
+        if (prev >= 0) _adm_mkl_set_local(prev);
+        return;
+    }
+    if (_adm_mkl_set) {
+        if (prev > 0) _adm_mkl_set(prev);
+        return;
+    }
+    if (_adm_flexi_set) {
+        if (prev > 0) _adm_flexi_set(prev);
     }
 }
 #else
@@ -372,80 +428,6 @@ static inline void adm_ll_fill_p1(
     for (size_t li = 0; li < n; ++li) {
         uint8_t u = (g_row[li] >> shift) & 0x03;
         p1[li] = _adm_ll_factor_branchless(r_in[li], u);
-    }
-}
-
-static inline void adm_sqp_fill_4snps_f64(
-    const uint8_t* __restrict g_row,
-    const double* __restrict qp0,
-    const double* __restrict qp1,
-    const double* __restrict qp2,
-    const double* __restrict qp3,
-    double* __restrict ts0,
-    double* __restrict ts1,
-    double* __restrict ts2,
-    double* __restrict ts3,
-    double* __restrict tdz0,
-    double* __restrict tdz1,
-    double* __restrict tdz2,
-    double* __restrict tdz3,
-    int n)
-{
-    for (int li = 0; li < n; ++li) {
-        uint8_t b = g_row[li];
-        uint8_t u0 = b & 0x03;
-        uint8_t u1 = (b >> 2) & 0x03;
-        uint8_t u2 = (b >> 4) & 0x03;
-        uint8_t u3 = (b >> 6) & 0x03;
-
-        double m0 = (double)(u0 != 3);
-        double m1 = (double)(u1 != 3);
-        double m2 = (double)(u2 != 3);
-        double m3 = (double)(u3 != 3);
-
-        double g0 = (double)u0;
-        double g1 = (double)u1;
-        double g2 = (double)u2;
-        double g3 = (double)u3;
-
-        double q0 = fmax(fmin(qp0[li], 1.0 - 1e-10), 1e-10);
-        double q1 = fmax(fmin(qp1[li], 1.0 - 1e-10), 1e-10);
-        double q2 = fmax(fmin(qp2[li], 1.0 - 1e-10), 1e-10);
-        double q3 = fmax(fmin(qp3[li], 1.0 - 1e-10), 1e-10);
-
-        double inv0 = m0 / (q0 * (1.0 - q0));
-        double inv1 = m1 / (q1 * (1.0 - q1));
-        double inv2 = m2 / (q2 * (1.0 - q2));
-        double inv3 = m3 / (q3 * (1.0 - q3));
-
-        tdz0[li] = (g0 - 2.0 * q0) * inv0;
-        tdz1[li] = (g1 - 2.0 * q1) * inv1;
-        tdz2[li] = (g2 - 2.0 * q2) * inv2;
-        tdz3[li] = (g3 - 2.0 * q3) * inv3;
-
-        ts0[li] = (g0 * (1.0 - 2.0 * q0) + 2.0 * q0 * q0) * (inv0 * inv0);
-        ts1[li] = (g1 * (1.0 - 2.0 * q1) + 2.0 * q1 * q1) * (inv1 * inv1);
-        ts2[li] = (g2 * (1.0 - 2.0 * q2) + 2.0 * q2 * q2) * (inv2 * inv2);
-        ts3[li] = (g3 * (1.0 - 2.0 * q3) + 2.0 * q3 * q3) * (inv3 * inv3);
-    }
-}
-
-static inline void adm_sqp_fill_1snp_f64(
-    const uint8_t* __restrict g_row,
-    uint8_t shift,
-    const double* __restrict qp,
-    double* __restrict ts,
-    double* __restrict tdz,
-    int n)
-{
-    for (int li = 0; li < n; ++li) {
-        uint8_t u = (g_row[li] >> shift) & 0x03;
-        double m = (double)(u != 3);
-        double g = (double)u;
-        double q = fmax(fmin(qp[li], 1.0 - 1e-10), 1e-10);
-        double inv = m / (q * (1.0 - q));
-        tdz[li] = (g - 2.0 * q) * inv;
-        ts[li] = (g * (1.0 - 2.0 * q) + 2.0 * q * q) * (inv * inv);
     }
 }
 

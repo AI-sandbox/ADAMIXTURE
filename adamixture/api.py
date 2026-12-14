@@ -220,9 +220,20 @@ def run(
         if cv_enabled:
             cv_args = argparse.Namespace(cv=int(cv), seed=int(seed))
             cv_index = run_cross_validation(
-                cv_args, G, N, M, this_K, P_np, Q_np, q_block=q_block
+                cv_args,
+                G,
+                N,
+                M,
+                this_K,
+                P,
+                Q,
+                q_block=q_block,
+                device=device_obj,
+                chunk_size=chunk_size,
+                threads_per_block=threads_per_block,
             )
             cv_score = float(cv_index)
+        del P, Q
 
         # Build return tuple for this K
         cv_dict = {"avg": cv_score} if cv_score is not None else None

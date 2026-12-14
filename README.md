@@ -92,7 +92,6 @@ By default, the following files will be output to the `SAVE_PATH` directory (the
 
 - A `.P` file, similar to ADMIXTURE.
 - A `.Q` file, similar to ADMIXTURE.
-- A `.png` plot file containing the visualization of the inferred ancestry proportions (Q matrix).
 
 Logs are printed to the `stdout` channel by default. If you want to save them to a file, you can use the command `tee` along with a pipe:
 
@@ -236,15 +235,14 @@ Key arguments:
 
 ## Memory requirements
 
-For one default BR-QN fit, let **N** = individuals, **M** = SNPs, and **K** = populations.
-Rough working-memory estimates in **bytes** are:
+For one default BR-QN fit (**N** = individuals, **M** = SNPs, **K** = populations), rough working memory in **bytes** (divide by `2^30` for GiB):
 
 | Device | Approximate memory |
 |---|---|
-| CPU RAM | `N*M/4 + 8*N*K² + 96*K*(M+N)` |
+| CPU RAM | `N*M/4 + 8*N*K² + 96*K*(M+N)` *(+ `~5*N*M` with `--cv`)* |
 | CUDA GPU VRAM | `8*(M+3*N)*K² + 160*K*(M+N)` *(+ `N*M/4` when GPU-resident)* |
 
-Divide by `2^30` for GiB and allow headroom for runtime overhead, CV, and multi-K runs. Apple MPS uses shared memory and mostly FP32 buffers, so the CUDA estimate does not directly apply.
+`--cv` adds no extra GPU VRAM. Allow headroom for runtime overhead and multi-K runs.
 
 ## Solvers
 

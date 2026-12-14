@@ -89,6 +89,7 @@ def test_qn_cannot_discard_improving_sqp_steps(monkeypatch):
     # when comparison with a previous LL of -inf would accept this candidate.
     def no_acceleration(output, x_next, x, *args):
         output[:] = x
+        return True
 
     monkeypatch.setattr(brqn, 'qn_extrapolate_ZAL', no_acceleration)
     p, q = brqn.optimize_original(G, P.copy(), Q.copy(), 1, K, M, N,
@@ -96,8 +97,8 @@ def test_qn_cannot_discard_improving_sqp_steps(monkeypatch):
     assert tools.loglikelihood(G, p, q) > initial_ll + 1.
 
 
-@pytest.mark.parametrize('accept_at', [2, None])
-def test_qn_backtracks_up_to_four_candidates(monkeypatch, accept_at):
+@pytest.mark.parametrize('accept_at', [1, 2, 3, None])
+def test_qn_preprojection_damping(monkeypatch, accept_at):
     import adamixture.model.br_qn as brqn
     rng = np.random.default_rng(31)
     M, N, K = 31, 8, 2
@@ -109,17 +110,43 @@ def test_qn_backtracks_up_to_four_candidates(monkeypatch, accept_at):
     def score(g_ptr, m, n, p, q):
         evaluated.append(np.concatenate((p.ravel(), q.ravel())).copy())
         if len(evaluated) == 1:
-            return 10.
-        return 11. if len(evaluated) - 1 == accept_at else 9.
+            return 10.0  # ll_base = ll(x_next2)
+        return 11.0 if len(evaluated) - 1 == accept_at else 9.0
 
-    def candidate(output, x_next, x, *args):
-        output[:] = x
-
-    monkeypatch.setattr(brqn, 'qn_extrapolate_ZAL', candidate)
     monkeypatch.setattr(tools, 'loglikelihood_packed', score)
-    p, q = brqn.optimize_original(G, P, Q, 1, K, M, N, 0., 3, 2, verbose=False)
-    assert len(evaluated) == 1 + (accept_at or 4)
-    for prev, current in zip(evaluated[1:], evaluated[2:]):
-        np.testing.assert_allclose(current, (prev + evaluated[0]) * .5, atol=1e-12, rtol=0)
+    p, q = brqn.optimize_original(G, P.copy(), Q.copy(), 1, K, M, N, 0.1, 3, 2, verbose=False)
+    assert len(evaluated) == 1 + (accept_at or 3)
     expected = evaluated[-1] if accept_at else evaluated[0]
     np.testing.assert_allclose(np.concatenate((p.ravel(), q.ravel())), expected, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("q", [3, 80])
+def test_qn_extrapolate_zal_deterministic_and_deep_history(q):
+    # The per-thread reduction must be reproducible run to run (no shared scratch across
+    # OpenMP threads), and history depths above 64 must still produce a step.
+    from adamixture.src.utils_c.cython.br_qn import qn_extrapolate_ZAL
+    rng = np.random.default_rng(7 + q)
+    dim = 40_000
+    U = rng.standard_normal((q, dim)).astype(np.float32)
+    D = (0.5 * U + 0.05 * rng.standard_normal((q, dim))).astype(np.float32)  # U - V
+    V = (U - D).astype(np.float32)
+    U64, V64 = U.astype(np.float64), V.astype(np.float64)
+    c_true = rng.uniform(-1.0, 1.0, q)
+    x_next = rng.standard_normal(dim)
+    x = x_next + (U64 - V64).T @ c_true
+
+    A = U64 @ (U64 - V64).T
+    A[np.diag_indices(q)] += 1e-12 * np.abs(np.diag(A)).mean()
+    c_ref = np.linalg.solve(A, U64 @ (x - x_next))
+    expected = x_next - V64.T @ c_ref
+
+    outs = []
+    for _ in range(10):
+        out = np.zeros(dim)
+        ok = qn_extrapolate_ZAL(out, x_next, x, U.ravel(), V.ravel(), q, dim,
+                                np.zeros(q * (q + 1)), np.zeros(q))
+        assert ok
+        outs.append(out)
+    for out in outs[1:]:
+        np.testing.assert_array_equal(out, outs[0])
+    np.testing.assert_allclose(outs[0], expected, rtol=1e-8, atol=1e-8)

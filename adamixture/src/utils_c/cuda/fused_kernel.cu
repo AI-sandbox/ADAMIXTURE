@@ -915,432 +915,148 @@ svd_xtu_ni_kernel(const uint8_t* __restrict__ G, const float* __restrict__ f,
 // Generic runtime-K kernels (K > 16) and runtime-L SVD kernels (L > 64).
 //
 // Specialized templates above cover 1 <= K <= 16 (and L <= 64) with everything in
-// registers. For larger K, storing a K x K Hessian per thread would spill into local
-// memory, so we tile the upper-triangular Hessian into 8 x 8 blocks (or 16-column
-// strips for EM/SVD) mapped onto blockIdx.x alongside the individual/SNP block index.
-// Consecutive blocks share the same individuals/SNPs and reuse G/P/Q in L2 cache;
-// register usage is O(1) regardless of K and shared memory stays <= 36 KB.
+// registers. For larger K:
+// - q_grad_hess and p_grad_hess use a tiled cuBLAS FP32 SGEMM backend with tiny
+//   elementwise weight and upper-triangle pack/unpack kernels, accumulating tile
+//   products in float64. This avoids recomputing H = P Q^T across Hessian blocks
+//   and runs in ~64-130 MB scratch VRAM for any K.
+// - loglik, Adam-EM, and SVD (L > 64) use strip-tiled runtime-K/L kernels.
 // --------------------------------------------------------------------------------
-constexpr int GEN_BK = 8;
 constexpr int GEN_STRIP = 16;
-constexpr int GEN_QTILE = 16;   // compile-time SNP tile for q_pass / em_t (4 bytes of G)
+constexpr int GEN_QTILE = 16;   // compile-time SNP tile for em_t (4 bytes of G)
 constexpr int GEN_LTILE = 8;    // compile-time SNP tile for loglik (2 bytes of G)
-constexpr int GEN_PSN = 8;      // compile-time individual sub-tile for p_pass / em_ab (2 words of G)
+constexpr int GEN_PSN = 8;      // compile-time individual sub-tile for em_ab (2 words of G)
 
-__device__ __forceinline__ void decode_utri(int hb, int nb, int& kb, int& lb) {
-    int row = 0;
-    int rem = hb;
-    while (rem >= nb - row) {
-        rem -= (nb - row);
-        ++row;
-    }
-    kb = row;
-    lb = row + rem;
+__device__ __forceinline__ void decode_utri_o1(int u, int K, int U, int& k, int& l) {
+    const int rev = U - 1 - u;
+    int r = (int)floorf(0.5f * (sqrtf(8.0f * (float)rev + 1.0f) - 1.0f));
+    while ((r + 1) * (r + 2) / 2 <= rev) ++r;
+    while (r * (r + 1) / 2 > rev) --r;
+    k = K - 1 - r;
+    l = K - 1 - (rev - r * (r + 1) / 2);
 }
 
-__device__ __forceinline__ void load_row8(const float* __restrict__ row, float (&out)[8]) {
-    const float4* r4 = reinterpret_cast<const float4*>(row);
-    const float4 v0 = r4[0];
-    const float4 v1 = r4[1];
-    out[0] = v0.x; out[1] = v0.y; out[2] = v0.z; out[3] = v0.w;
-    out[4] = v1.x; out[5] = v1.y; out[6] = v1.z; out[7] = v1.w;
-}
-
-__global__ void __launch_bounds__(128)
-q_pass_generic_kernel(const uint8_t* __restrict__ G, const double* __restrict__ P,
-                      const float* __restrict__ Qt, int64_t N, int K, int KP,
-                      int64_t m_start, int64_t m_count, int64_t snps_per_block,
-                      double* __restrict__ XtX, double* __restrict__ Xtz)
+__global__ void __launch_bounds__(256)
+prep_po_tile_kernel(const double* __restrict__ P, int64_t m_off, int tm, int K,
+                    float* __restrict__ Pf, float* __restrict__ Of)
 {
-    extern __shared__ __align__(16) float smem[];
-    float* Ps = smem;
-    float* Os = smem + GEN_QTILE * KP;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)tm * K;
+    if (idx >= total) return;
+    const int i = (int)(idx / K);
+    const int k = (int)(idx % K);
+    const double pv = P[(m_off + i) * K + k];
+    Pf[idx] = (float)pv;
+    Of[idx] = (float)(1.0 - pv);
+}
 
-    const int nb = KP / GEN_BK;
-    const int n_hb = nb * (nb + 1) / 2;
-    const int hb = (int)((int64_t)blockIdx.x % n_hb);
-    const int64_t n_blk = (int64_t)blockIdx.x / n_hb;
-    const int64_t n = n_blk * 128 + threadIdx.x;
-    const bool active = n < N;
+__global__ void __launch_bounds__(256)
+pack_utri_po_kernel(const float* __restrict__ Pf, const float* __restrict__ Of,
+                    int tm, int K, int U,
+                    float* __restrict__ PP, float* __restrict__ OO)
+{
+    const int u = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (u >= U || r >= tm) return;
+    int k, l;
+    decode_utri_o1(u, K, U, k, l);
+    const int64_t base = (int64_t)r * K;
+    const int64_t out_idx = (int64_t)r * U + u;
+    PP[out_idx] = Pf[base + k] * Pf[base + l];
+    OO[out_idx] = Of[base + k] * Of[base + l];
+}
 
-    int kb, lb;
-    decode_utri(hb, nb, kb, lb);
-    const bool diag = (kb == lb);
-    const int k0 = kb * GEN_BK;
-    const int l0 = lb * GEN_BK;
+__global__ void __launch_bounds__(256)
+pack_utri_qt_kernel(const float* __restrict__ Qt, int64_t N, int64_t n0,
+                    int tn, int K, int U, float* __restrict__ QQ)
+{
+    const int u = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = blockIdx.y;
+    if (u >= U || j >= tn) return;
+    int k, l;
+    decode_utri_o1(u, K, U, k, l);
+    const int64_t n = n0 + j;
+    QQ[(int64_t)j * U + u] = __ldg(&Qt[(int64_t)k * N + n]) * __ldg(&Qt[(int64_t)l * N + n]);
+}
 
-    const int64_t b0 = (int64_t)blockIdx.y * snps_per_block;
-    const int64_t b1 = min(b0 + snps_per_block, m_count);
-    const bool use_atomic = (gridDim.y > 1);
-
-    float gr[GEN_BK];
-    float hs[GEN_BK][GEN_BK];
+__global__ void __launch_bounds__(256)
+q_tile_weights_kernel(const uint8_t* __restrict__ G, int64_t N,
+                      int64_t m0, int tm, int64_t n0, int tn,
+                      float* __restrict__ H_ca, float* __restrict__ OmH_cb,
+                      float* __restrict__ W1, float* __restrict__ W2)
+{
+    const int j = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    const int br = blockIdx.y;
+    if (j >= tn) return;
+    const int i0 = br * 4;
+    if (i0 >= tm) return;
+    const uint32_t byte = (uint32_t)__ldg(&G[((m0 >> 2) + br) * N + (n0 + j)]);
+    const int sub = min(4, tm - i0);
 #pragma unroll
-    for (int r = 0; r < GEN_BK; ++r) {
-        gr[r] = 0.0f;
-#pragma unroll
-        for (int c = 0; c < GEN_BK; ++c) hs[r][c] = 0.0f;
-    }
-
-    int snps_since_flush = 0;
-    for (int64_t t0 = b0; t0 < b1; t0 += GEN_QTILE) {
-        const int tl = (int)min((int64_t)GEN_QTILE, b1 - t0);
-        __syncthreads();
-        for (int idx = threadIdx.x; idx < GEN_QTILE * KP; idx += 128) {
-            const int i = idx / KP, k = idx % KP;
-            if (i < tl && k < K) {
-                const double pv = P[(m_start + t0 + i) * K + k];
-                Ps[idx] = (float)pv;
-                Os[idx] = (float)(1.0 - pv);
-            } else {
-                Ps[idx] = 0.0f;
-                Os[idx] = 0.0f;
-            }
-        }
-        __syncthreads();
-
-        if (active) {
-            float h_arr[GEN_QTILE], o_arr[GEN_QTILE];
-#pragma unroll
-            for (int i = 0; i < GEN_QTILE; ++i) { h_arr[i] = 0.0f; o_arr[i] = 0.0f; }
-            for (int k = 0; k < K; ++k) {
-                const float qk = __ldg(&Qt[(int64_t)k * N + n]);
-#pragma unroll
-                for (int i = 0; i < GEN_QTILE; ++i) {
-                    h_arr[i] = fmaf(Ps[i * KP + k], qk, h_arr[i]);
-                    o_arr[i] = fmaf(Os[i * KP + k], qk, o_arr[i]);
-                }
-            }
-
-#pragma unroll
-            for (int ib = 0; ib < GEN_QTILE / 4; ++ib) {
-                const int i0 = ib * 4;
-                const uint32_t byte = (i0 < tl) ? (uint32_t)__ldg(&G[((t0 + i0) >> 2) * N + n]) : 0xFFu;
-#pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    const int i = i0 + s;
-                    const uint32_t g = (i < tl) ? ((byte >> (2 * s)) & 3u) : 3u;
-                    const float hv = fmaxf(h_arr[i], H_MIN);
-                    const float ov = fmaxf(o_arr[i], H_MIN);
-                    const float ih = fast_rcp(hv);
-                    const float io = fast_rcp(ov);
-                    const bool obs = (g != 3u);
-                    const float gf = obs ? (float)g : 0.0f;
-                    const float g2 = obs ? 2.0f - (float)g : 0.0f;
-                    const float ca = gf * ih;
-                    const float cb = g2 * io;
-                    const float w1 = ca * ih;
-                    const float w2 = cb * io;
-
-                    float pr[GEN_BK];
-                    load_row8(Ps + i * KP + k0, pr);
-                    if (diag) {
-#pragma unroll
-                        for (int r = 0; r < GEN_BK; ++r) {
-                            gr[r] = fmaf(ca, pr[r], gr[r]);
-                            const float tp = w1 * pr[r];
-#pragma unroll
-                            for (int c = r; c < GEN_BK; ++c) hs[r][c] = fmaf(tp, pr[c], hs[r][c]);
-                        }
-                        load_row8(Os + i * KP + k0, pr);
-#pragma unroll
-                        for (int r = 0; r < GEN_BK; ++r) {
-                            gr[r] = fmaf(cb, pr[r], gr[r]);
-                            const float to = w2 * pr[r];
-#pragma unroll
-                            for (int c = r; c < GEN_BK; ++c) hs[r][c] = fmaf(to, pr[c], hs[r][c]);
-                        }
-                    } else {
-                        float pc[GEN_BK];
-                        load_row8(Ps + i * KP + l0, pc);
-#pragma unroll
-                        for (int r = 0; r < GEN_BK; ++r) {
-                            const float tp = w1 * pr[r];
-#pragma unroll
-                            for (int c = 0; c < GEN_BK; ++c) hs[r][c] = fmaf(tp, pc[c], hs[r][c]);
-                        }
-                        load_row8(Os + i * KP + k0, pr);
-                        load_row8(Os + i * KP + l0, pc);
-#pragma unroll
-                        for (int r = 0; r < GEN_BK; ++r) {
-                            const float to = w2 * pr[r];
-#pragma unroll
-                            for (int c = 0; c < GEN_BK; ++c) hs[r][c] = fmaf(to, pc[c], hs[r][c]);
-                        }
-                    }
-                }
-            }
-
-            snps_since_flush += tl;
-            if (snps_since_flush >= 2048 || t0 + GEN_QTILE >= b1) {
-                if (diag) {
-#pragma unroll
-                    for (int r = 0; r < GEN_BK; ++r) {
-                        const int kr = k0 + r;
-                        if (kr < K) {
-                            if (use_atomic) atomicAdd(&Xtz[n * K + kr], (double)gr[r]);
-                            else Xtz[n * K + kr] += (double)gr[r];
-                        }
-                        gr[r] = 0.0f;
-                    }
-#pragma unroll
-                    for (int r = 0; r < GEN_BK; ++r) {
-                        const int kr = k0 + r;
-#pragma unroll
-                        for (int c = r; c < GEN_BK; ++c) {
-                            const int lc = l0 + c;
-                            if (kr < K && lc < K) {
-                                const double v = (double)hs[r][c];
-                                if (use_atomic) {
-                                    atomicAdd(&XtX[(n * K + kr) * K + lc], v);
-                                    if (lc != kr) atomicAdd(&XtX[(n * K + lc) * K + kr], v);
-                                } else {
-                                    XtX[(n * K + kr) * K + lc] += v;
-                                    if (lc != kr) XtX[(n * K + lc) * K + kr] += v;
-                                }
-                            }
-                            hs[r][c] = 0.0f;
-                        }
-                    }
-                } else {
-#pragma unroll
-                    for (int r = 0; r < GEN_BK; ++r) {
-                        const int kr = k0 + r;
-#pragma unroll
-                        for (int c = 0; c < GEN_BK; ++c) {
-                            const int lc = l0 + c;
-                            if (kr < K && lc < K) {
-                                const double v = (double)hs[r][c];
-                                if (use_atomic) {
-                                    atomicAdd(&XtX[(n * K + kr) * K + lc], v);
-                                    atomicAdd(&XtX[(n * K + lc) * K + kr], v);
-                                } else {
-                                    XtX[(n * K + kr) * K + lc] += v;
-                                    XtX[(n * K + lc) * K + kr] += v;
-                                }
-                            }
-                            hs[r][c] = 0.0f;
-                        }
-                    }
-                }
-                snps_since_flush = 0;
-            }
-        }
+    for (int s = 0; s < 4; ++s) {
+        if (s >= sub) break;
+        const int64_t idx = (int64_t)(i0 + s) * tn + j;
+        const uint32_t g = (byte >> (2 * s)) & 3u;
+        const float hv = fmaxf(H_ca[idx], H_MIN);
+        const float ov = fmaxf(OmH_cb[idx], H_MIN);
+        const float ih = fast_rcp(hv);
+        const float io = fast_rcp(ov);
+        const bool obs = (g != 3u);
+        const float ca = obs ? (float)g * ih : 0.0f;
+        const float cb = obs ? (2.0f - (float)g) * io : 0.0f;
+        H_ca[idx] = ca;
+        OmH_cb[idx] = cb;
+        W1[idx] = ca * ih;
+        W2[idx] = cb * io;
     }
 }
 
-__global__ void __launch_bounds__(128)
-p_pass_generic_kernel(const uint8_t* __restrict__ G, const float* __restrict__ Pf,
-                      const float* __restrict__ Of, const float* __restrict__ Qt,
-                      int64_t N, int K, int KP, int TN, int64_t m_start, int64_t m_count,
-                      int tiles_per_chunk, double* __restrict__ XtX, double* __restrict__ Xtz)
+__global__ void __launch_bounds__(256)
+p_tile_weights_kernel(const uint8_t* __restrict__ G, int64_t N,
+                      int64_t m0, int tm, int64_t n0, int tn,
+                      float* __restrict__ H_c, float* __restrict__ OmH_w)
 {
-    extern __shared__ __align__(16) float smem[];
-    const int GW = TN / 4 + 1;
-    float* qs = smem;
-    uint32_t* gs = reinterpret_cast<uint32_t*>(smem + TN * KP);
-
-    const int nb = KP / GEN_BK;
-    const int n_hb = nb * (nb + 1) / 2;
-    const int hb = (int)((int64_t)blockIdx.x % n_hb);
-    const int64_t snp_blk = (int64_t)blockIdx.x / n_hb;
-
-    int kb, lb;
-    decode_utri(hb, nb, kb, lb);
-    const bool diag = (kb == lb);
-    const int k0 = kb * GEN_BK;
-    const int l0 = lb * GEN_BK;
-
-    const int t = threadIdx.x;
-    const int rl = t >> 2;
-    const int shift = 2 * (t & 3);
-    const int64_t n_rows_total = (m_count + 3) >> 2;
-    const int64_t row0 = snp_blk * PO_RB;
-    const int64_t m_local = (row0 + rl) * 4 + (t & 3);
-    const bool valid = m_local < m_count;
-    const int64_t m = m_start + m_local;
-
-    const int n_tiles = (int)((N + TN - 1) / TN);
-    const int tile0 = blockIdx.y * tiles_per_chunk;
-    const int tile1 = min(n_tiles, tile0 + tiles_per_chunk);
-    const bool use_atomic = (gridDim.y > 1);
-
-    float g_out[GEN_BK];
-    float hs[GEN_BK][GEN_BK];
+    const int j = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    const int br = blockIdx.y;
+    if (j >= tn) return;
+    const int i0 = br * 4;
+    if (i0 >= tm) return;
+    const uint32_t byte = (uint32_t)__ldg(&G[((m0 >> 2) + br) * N + (n0 + j)]);
+    const int sub = min(4, tm - i0);
 #pragma unroll
-    for (int r = 0; r < GEN_BK; ++r) {
-        g_out[r] = 0.0f;
-#pragma unroll
-        for (int c = 0; c < GEN_BK; ++c) hs[r][c] = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        if (s >= sub) break;
+        const int64_t idx = (int64_t)(i0 + s) * tn + j;
+        const uint32_t g = (byte >> (2 * s)) & 3u;
+        const float hv = fmaxf(H_c[idx], H_MIN);
+        const float ov = fmaxf(OmH_w[idx], H_MIN);
+        const float ih = fast_rcp(hv);
+        const float io = fast_rcp(ov);
+        const bool obs = (g != 3u);
+        const float ca = obs ? (float)g * ih : 0.0f;
+        const float cb = obs ? (2.0f - (float)g) * io : 0.0f;
+        H_c[idx] = ca - cb;
+        OmH_w[idx] = fmaf(ca, ih, cb * io);
     }
+}
 
-    bool first_flush = true;
-    int indiv_since_flush = 0;
-
-    for (int tile = tile0; tile < tile1; ++tile) {
-        const int64_t n0 = (int64_t)tile * TN;
-        const int tn = (int)min((int64_t)TN, N - n0);
-        __syncthreads();
-        for (int idx = t; idx < KP * TN; idx += 128) {
-            const int k = idx / TN, j = idx % TN;
-            qs[j * KP + k] = (k < K && j < tn) ? __ldg(&Qt[(int64_t)k * N + n0 + j]) : 0.0f;
-        }
-        for (int idx = t; idx < PO_RB * (TN / 4); idx += 128) {
-            const int r = idx / (TN / 4), w = idx % (TN / 4);
-            const int64_t gr = row0 + r;
-            uint32_t v = 0xFFFFFFFFu;
-            if (gr < n_rows_total) {
-                const uint8_t* src = G + gr * N + n0 + 4 * w;
-                const int left = tn - 4 * w;
-                if (left >= 4) {
-                    v = (uint32_t)__ldg(src) | ((uint32_t)__ldg(src + 1) << 8) |
-                        ((uint32_t)__ldg(src + 2) << 16) | ((uint32_t)__ldg(src + 3) << 24);
-                } else {
-                    for (int b = 0; b < left; ++b)
-                        v = (v & ~(0xFFu << (8 * b))) | ((uint32_t)__ldg(src + b) << (8 * b));
-                }
-            }
-            gs[r * GW + w] = v;
-        }
-        __syncthreads();
-
-        if (!valid) continue;
-
-        float g_in[GEN_BK];
-#pragma unroll
-        for (int r = 0; r < GEN_BK; ++r) g_in[r] = 0.0f;
-
-        const int nw = (tn + 3) >> 2;
-        for (int w0 = 0; w0 < nw; w0 += 2) {
-            const int j0 = w0 * 4;
-            float h_arr[GEN_PSN], o_arr[GEN_PSN];
-#pragma unroll
-            for (int s = 0; s < GEN_PSN; ++s) { h_arr[s] = 0.0f; o_arr[s] = 0.0f; }
-            for (int k = 0; k < K; ++k) {
-                const float pk = __ldg(&Pf[m * K + k]);
-                const float ok = __ldg(&Of[m * K + k]);
-#pragma unroll
-                for (int s = 0; s < GEN_PSN; ++s) {
-                    const float qv = qs[(j0 + s) * KP + k];
-                    h_arr[s] = fmaf(pk, qv, h_arr[s]);
-                    o_arr[s] = fmaf(ok, qv, o_arr[s]);
-                }
-            }
-
-#pragma unroll
-            for (int dw = 0; dw < 2; ++dw) {
-                const uint32_t gw = (w0 + dw < nw) ? (gs[rl * GW + w0 + dw] >> shift) : 0xFFFFFFFFu;
-#pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    const int s = dw * 4 + b;
-                    const uint32_t g = (gw >> (8 * b)) & 3u;
-                    const float hv = fmaxf(h_arr[s], H_MIN);
-                    const float ov = fmaxf(o_arr[s], H_MIN);
-                    const float ih = fast_rcp(hv);
-                    const float io = fast_rcp(ov);
-                    const bool obs = (g != 3u);
-                    const float gf = obs ? (float)g : 0.0f;
-                    const float g2 = obs ? 2.0f - (float)g : 0.0f;
-                    const float ca = gf * ih;
-                    const float cb = g2 * io;
-                    const float c_val = ca - cb;
-                    const float wgt = fmaf(ca, ih, cb * io);
-
-                    float qr[GEN_BK];
-                    load_row8(qs + (j0 + s) * KP + k0, qr);
-                    if (diag) {
-#pragma unroll
-                        for (int r = 0; r < GEN_BK; ++r) {
-                            g_in[r] = fmaf(c_val, qr[r], g_in[r]);
-                            const float tq = wgt * qr[r];
-#pragma unroll
-                            for (int cc = r; cc < GEN_BK; ++cc) {
-                                hs[r][cc] = fmaf(tq, qr[cc], hs[r][cc]);
-                            }
-                        }
-                    } else {
-                        float qc[GEN_BK];
-                        load_row8(qs + (j0 + s) * KP + l0, qc);
-#pragma unroll
-                        for (int r = 0; r < GEN_BK; ++r) {
-                            const float tq = wgt * qr[r];
-#pragma unroll
-                            for (int cc = 0; cc < GEN_BK; ++cc) {
-                                hs[r][cc] = fmaf(tq, qc[cc], hs[r][cc]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (diag) {
-#pragma unroll
-            for (int r = 0; r < GEN_BK; ++r) g_out[r] += g_in[r];
-        }
-
-        indiv_since_flush += tn;
-        if (indiv_since_flush >= 2048 || tile + 1 == tile1) {
-            if (diag) {
-#pragma unroll
-                for (int r = 0; r < GEN_BK; ++r) {
-                    const int kr = k0 + r;
-                    if (kr < K) {
-                        const double v = (double)g_out[r];
-                        if (use_atomic) atomicAdd(&Xtz[m * K + kr], v);
-                        else if (first_flush) Xtz[m * K + kr] = v;
-                        else Xtz[m * K + kr] += v;
-                    }
-                    g_out[r] = 0.0f;
-                }
-#pragma unroll
-                for (int r = 0; r < GEN_BK; ++r) {
-                    const int kr = k0 + r;
-#pragma unroll
-                    for (int cc = r; cc < GEN_BK; ++cc) {
-                        const int lc = l0 + cc;
-                        if (kr < K && lc < K) {
-                            const double v = (double)hs[r][cc];
-                            if (use_atomic) {
-                                atomicAdd(&XtX[(m * K + kr) * K + lc], v);
-                                if (lc != kr) atomicAdd(&XtX[(m * K + lc) * K + kr], v);
-                            } else if (first_flush) {
-                                XtX[(m * K + kr) * K + lc] = v;
-                                XtX[(m * K + lc) * K + kr] = v;
-                            } else {
-                                XtX[(m * K + kr) * K + lc] += v;
-                                if (lc != kr) XtX[(m * K + lc) * K + kr] += v;
-                            }
-                        }
-                        hs[r][cc] = 0.0f;
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int r = 0; r < GEN_BK; ++r) {
-                    const int kr = k0 + r;
-#pragma unroll
-                    for (int cc = 0; cc < GEN_BK; ++cc) {
-                        const int lc = l0 + cc;
-                        if (kr < K && lc < K) {
-                            const double v = (double)hs[r][cc];
-                            if (use_atomic) {
-                                atomicAdd(&XtX[(m * K + kr) * K + lc], v);
-                                atomicAdd(&XtX[(m * K + lc) * K + kr], v);
-                            } else if (first_flush) {
-                                XtX[(m * K + kr) * K + lc] = v;
-                                XtX[(m * K + lc) * K + kr] = v;
-                            } else {
-                                XtX[(m * K + kr) * K + lc] += v;
-                                XtX[(m * K + lc) * K + kr] += v;
-                            }
-                        }
-                        hs[r][cc] = 0.0f;
-                    }
-                }
-            }
-            first_flush = false;
-            indiv_since_flush = 0;
-        }
+__global__ void __launch_bounds__(256)
+unpack_utri_sym_kernel(const double* __restrict__ XtX_utri, int nrows, int K, int U,
+                       bool add_mode, double* __restrict__ XtX_out)
+{
+    const int u = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (u >= U || r >= nrows) return;
+    int k, l;
+    decode_utri_o1(u, K, U, k, l);
+    const double v = XtX_utri[(int64_t)r * U + u];
+    const int64_t row_off = (int64_t)r * K * K;
+    if (add_mode) {
+        XtX_out[row_off + (int64_t)k * K + l] += v;
+        if (k != l) XtX_out[row_off + (int64_t)l * K + k] += v;
+    } else {
+        XtX_out[row_off + (int64_t)k * K + l] = v;
+        if (k != l) XtX_out[row_off + (int64_t)l * K + k] = v;
     }
 }
 
@@ -1910,6 +1626,294 @@ freq_kernel(const uint8_t* __restrict__ G, int64_t N, int64_t m_start, int64_t m
     }
 }
 
+// --------------------------------------------------------------------------------
+// Cross-validation kernels on 2-bit packed genotypes:
+//   * cv_row_counts_kernel / cv_compact_non_missing_i32_kernel: exact row-major
+//     non-missing counts and int32 flat-index extraction matching CPU CV.
+//   * cv_mask_entries_kernel / cv_restore_entries_kernel: race-free parallel
+//     2-bit masking & restoration via 32-bit aligned atomicOr / atomicAnd.
+//   * cv_deviance_entries_kernel: double-precision squared binomial deviance sum.
+//   * cv_mask_hash_kernel / cv_deviance_hash_kernel: zero-index-buffer SplitMix64
+//     streaming hash-fold masking and deviance evaluation for large matrices.
+// --------------------------------------------------------------------------------
+__global__ void __launch_bounds__(256)
+cv_row_counts_kernel(const uint8_t* __restrict__ G, int64_t N, int64_t m_start,
+                     int64_t m_count, int64_t* __restrict__ counts)
+{
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_global = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int64_t n_warps = ((int64_t)gridDim.x * blockDim.x) >> 5;
+    const int64_t n_rows = (m_count + 3) >> 2;
+    for (int64_t row = warp_global; row < n_rows; row += n_warps) {
+        const uint8_t* grow = G + row * N;
+        int64_t cnts[4] = {0, 0, 0, 0};
+        for (int64_t n = lane; n < N; n += 32) {
+            const uint32_t b = grow[n];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                cnts[s] += (((b >> (2 * s)) & 3u) != 3u);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                cnts[s] += __shfl_xor_sync(0xffffffffu, cnts[s], o);
+            }
+        }
+        if (lane < 4) {
+            const int64_t m = row * 4 + lane;
+            if (m < m_count) {
+                counts[m_start + m] = cnts[lane];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+cv_compact_non_missing_i32_kernel(const uint8_t* __restrict__ G,
+                                  const int64_t* __restrict__ row_offsets,
+                                  int64_t N, int64_t m_start, int64_t m_count,
+                                  int32_t* __restrict__ out)
+{
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_global = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int64_t n_warps = ((int64_t)gridDim.x * blockDim.x) >> 5;
+    const uint32_t lower_mask = (1u << lane) - 1u;
+
+    for (int64_t m_local = warp_global; m_local < m_count; m_local += n_warps) {
+        const int64_t m_global = m_start + m_local;
+        int64_t pos = (m_global == 0) ? 0 : row_offsets[m_global - 1];
+        const uint8_t* grow = G + (m_local >> 2) * N;
+        const int shift = (int)((m_local & 3) << 1);
+        const int64_t base_idx = m_global * N;
+
+        for (int64_t n0 = 0; n0 < N; n0 += 32) {
+            const int64_t n = n0 + lane;
+            const bool obs = (n < N) && (((grow[n] >> shift) & 3u) != 3u);
+            const uint32_t ballot = __ballot_sync(0xffffffffu, obs);
+            if (obs) {
+                const int rank = __popc(ballot & lower_mask);
+                out[pos + rank] = (int32_t)(base_idx + n);
+            }
+            pos += __popc(ballot);
+        }
+    }
+}
+
+template <typename IndexT>
+__global__ void __launch_bounds__(256)
+cv_mask_entries_kernel(uint8_t* __restrict__ G, const IndexT* __restrict__ flat_entries,
+                       uint8_t* __restrict__ saved_values, int64_t n_entries, int64_t N)
+{
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_entries;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t idx = (int64_t)flat_entries[i];
+        const int64_t row = idx / N;
+        const int64_t col = idx % N;
+        const int64_t byte_index = (row >> 2) * N + col;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(G + byte_index);
+        uint32_t* word_ptr = reinterpret_cast<uint32_t*>(addr & ~uintptr_t(3));
+        const uint32_t bit_shift = (uint32_t)(((addr & uintptr_t(3)) << 3) + ((row & 3) << 1));
+        const uint32_t old_word = atomicOr(word_ptr, 3u << bit_shift);
+        saved_values[i] = (uint8_t)((old_word >> bit_shift) & 3u);
+    }
+}
+
+template <typename IndexT>
+__global__ void __launch_bounds__(256)
+cv_restore_entries_kernel(uint8_t* __restrict__ G, const IndexT* __restrict__ flat_entries,
+                          const uint8_t* __restrict__ saved_values, int64_t n_entries, int64_t N)
+{
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_entries;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t idx = (int64_t)flat_entries[i];
+        const int64_t row = idx / N;
+        const int64_t col = idx % N;
+        const int64_t byte_index = (row >> 2) * N + col;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(G + byte_index);
+        uint32_t* word_ptr = reinterpret_cast<uint32_t*>(addr & ~uintptr_t(3));
+        const uint32_t bit_shift = (uint32_t)(((addr & uintptr_t(3)) << 3) + ((row & 3) << 1));
+        const uint32_t clear_mask = ~(3u << bit_shift);
+        const uint32_t set_mask = ((uint32_t)(saved_values[i] & 3u)) << bit_shift;
+        atomicAnd(word_ptr, clear_mask);
+        if (set_mask != 0u) {
+            atomicOr(word_ptr, set_mask);
+        }
+    }
+}
+
+__device__ __forceinline__ double cv_entry_deviance(uint32_t g, const double* __restrict__ p_row,
+                                                    const double* __restrict__ q_row, int K)
+{
+    double mu = 0.0;
+    for (int k = 0; k < K; ++k) {
+        mu += q_row[k] * p_row[k];
+    }
+    mu *= 2.0;
+    if (mu < 1e-10) {
+        mu = 1e-10;
+    } else if (mu > 2.0 - 1e-10) {
+        mu = 2.0 - 1e-10;
+    }
+    if (g == 0u) {
+        return 2.0 * ::log(2.0 / (2.0 - mu));
+    } else if (g == 1u) {
+        return -::log(mu * (2.0 - mu));
+    } else {
+        return 2.0 * ::log(2.0 / mu);
+    }
+}
+
+template <typename IndexT>
+__global__ void __launch_bounds__(256)
+cv_deviance_entries_kernel(const uint8_t* __restrict__ saved_values,
+                           const IndexT* __restrict__ flat_entries,
+                           const double* __restrict__ P,
+                           const double* __restrict__ Q,
+                           int64_t n_entries, int64_t N, int K,
+                           double* __restrict__ out)
+{
+    __shared__ double red[8];
+    double acc = 0.0;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_entries;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t idx = (int64_t)flat_entries[i];
+        const int64_t row = idx / N;
+        const int64_t col = idx % N;
+        acc += cv_entry_deviance((uint32_t)saved_values[i], P + row * K, Q + col * K, K);
+    }
+    acc = warp_sum_d(acc);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double block_sum = 0.0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) block_sum += red[w];
+        atomicAdd(out, block_sum);
+    }
+}
+
+__device__ __forceinline__ bool cv_in_hash_fold(uint64_t idx, uint64_t seed,
+                                                uint64_t n_folds, uint64_t fold)
+{
+    uint64_t h = idx + seed + 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return (h % n_folds) == fold;
+}
+
+__global__ void __launch_bounds__(256)
+cv_mask_hash_kernel(uint8_t* __restrict__ G, int64_t N, int64_t m_start, int64_t m_count,
+                    uint64_t seed, uint64_t n_folds, uint64_t fold,
+                    int64_t* __restrict__ masked_count)
+{
+    static_assert(sizeof(unsigned long long) == sizeof(int64_t), "64-bit unsigned long long required");
+    __shared__ unsigned long long red[8];
+    const int64_t n_rows = (m_count + 3) >> 2;
+    const int64_t total_bytes = n_rows * N;
+    unsigned long long local_cnt = 0;
+
+    for (int64_t idx_byte = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx_byte < total_bytes;
+         idx_byte += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx_byte / N;
+        const int64_t n = idx_byte % N;
+        const uint8_t b = G[idx_byte];
+        uint8_t new_b = b;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int64_t m_local = r * 4 + s;
+            if (m_local < m_count) {
+                const uint32_t g = (b >> (2 * s)) & 3u;
+                if (g != 3u) {
+                    const uint64_t flat_idx = (uint64_t)(m_start + m_local) * (uint64_t)N + (uint64_t)n;
+                    if (cv_in_hash_fold(flat_idx, seed, n_folds, fold)) {
+                        new_b |= (uint8_t)(3u << (2 * s));
+                        ++local_cnt;
+                    }
+                }
+            }
+        }
+        if (new_b != b) {
+            G[idx_byte] = new_b;
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        local_cnt += __shfl_down_sync(0xffffffffu, local_cnt, o);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = local_cnt;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long block_cnt = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) block_cnt += red[w];
+        if (block_cnt > 0) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(masked_count), block_cnt);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+cv_deviance_hash_kernel(const uint8_t* __restrict__ G,
+                        const double* __restrict__ P,
+                        const double* __restrict__ Q,
+                        int64_t N, int K, int64_t m_start, int64_t m_count,
+                        uint64_t seed, uint64_t n_folds, uint64_t fold,
+                        double* __restrict__ out)
+{
+    __shared__ double red[8];
+    const int64_t n_rows = (m_count + 3) >> 2;
+    const int64_t total_bytes = n_rows * N;
+    double acc = 0.0;
+
+    for (int64_t idx_byte = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx_byte < total_bytes;
+         idx_byte += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx_byte / N;
+        const int64_t n = idx_byte % N;
+        const uint8_t b = G[idx_byte];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int64_t m_local = r * 4 + s;
+            if (m_local < m_count) {
+                const uint32_t g = (b >> (2 * s)) & 3u;
+                if (g != 3u) {
+                    const int64_t m_global = m_start + m_local;
+                    const uint64_t flat_idx = (uint64_t)m_global * (uint64_t)N + (uint64_t)n;
+                    if (cv_in_hash_fold(flat_idx, seed, n_folds, fold)) {
+                        acc += cv_entry_deviance(g, P + m_global * K, Q + n * K, K);
+                    }
+                }
+            }
+        }
+    }
+
+    acc = warp_sum_d(acc);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double block_sum = 0.0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) block_sum += red[w];
+        atomicAdd(out, block_sum);
+    }
+}
+
 int sm_count(const torch::Tensor& t) {
     int dev = t.get_device();
     int sms = 0;
@@ -1919,6 +1923,17 @@ int sm_count(const torch::Tensor& t) {
 
 // Pick a SNP range per block so the 2-D grid has enough blocks, bounded so the
 // float32 per-thread partial sums stay short. Always a multiple of TILE (and 4).
+// The K > 16 gradient / Hessian path runs float32 cuBLAS GEMMs through at::mm_out, which
+// would follow torch's global TF32 switch (allow_tf32 / set_float32_matmul_precision).
+// Hold full FP32 for the duration of the call and restore the caller's setting.
+struct NoTF32Guard {
+    bool prev;
+    NoTF32Guard() : prev(at::globalContext().allowTF32CuBLAS()) { at::globalContext().setAllowTF32CuBLAS(false); }
+    ~NoTF32Guard() { at::globalContext().setAllowTF32CuBLAS(prev); }
+    NoTF32Guard(const NoTF32Guard&) = delete;
+    NoTF32Guard& operator=(const NoTF32Guard&) = delete;
+};
+
 int64_t pick_snps_per_block(int64_t bx, int64_t m_count, int sms, int tile) {
     const int64_t target_blocks = (int64_t)sms * 16;
     int64_t by = (target_blocks + bx - 1) / bx;
@@ -1990,18 +2005,81 @@ void q_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
 #undef LAUNCH_Q
 #undef LAUNCH_Q_NI
     } else {
-        const int KP = (int)(((K + GEN_BK - 1) / GEN_BK) * GEN_BK);
-        const int nb = KP / GEN_BK;
-        const int n_hb = nb * (nb + 1) / 2;
-        const size_t smem_bytes = (size_t)2 * GEN_QTILE * KP * sizeof(float);
-        TORCH_CHECK(smem_bytes <= 48 * 1024, "K=", K, " exceeds shared memory limit for q_grad_hess");
-        const int64_t n_ind_blk = (N + 127) / 128;
-        const int64_t bx = n_ind_blk * n_hb;
-        const int64_t spb = pick_generic_spb(bx, m_count, sm_count(G), GEN_QTILE);
-        dim3 grid((unsigned)bx, (unsigned)((m_count + spb - 1) / spb));
-        q_pass_generic_kernel<<<grid, 128, smem_bytes, stream>>>(
-            G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, (int)K, KP,
-            m_start, m_count, spb, XtX.data_ptr<double>(), Xtz.data_ptr<double>());
+        const NoTF32Guard no_tf32;
+        const int Ki = (int)K;
+        const int U = Ki * (Ki + 1) / 2;
+        const int64_t TM = std::min<int64_t>(m_count, 1024);
+        const int64_t max_tn = std::max<int64_t>(256, std::min<int64_t>(4096, (64LL * 1024 * 1024) / (12LL * U)));
+        const int64_t TN = std::min<int64_t>(N, max_tn);
+        auto opts_f32 = Qt.options();
+        auto opts_f64 = P.options();
+
+        auto Pf_buf = torch::empty({TM * K}, opts_f32);
+        auto Of_buf = torch::empty({TM * K}, opts_f32);
+        auto PP_buf = torch::empty({TM * U}, opts_f32);
+        auto OO_buf = torch::empty({TM * U}, opts_f32);
+        auto H_buf = torch::empty({TM * TN}, opts_f32);
+        auto OmH_buf = torch::empty({TM * TN}, opts_f32);
+        auto W1_buf = torch::empty({TM * TN}, opts_f32);
+        auto W2_buf = torch::empty({TM * TN}, opts_f32);
+        auto Xtz_f32_buf = torch::empty({TN * K}, opts_f32);
+        auto XtX_f32_buf = torch::empty({TN * U}, opts_f32);
+        auto Xtz_acc_buf = torch::empty({TN * K}, opts_f64);
+        auto XtX_acc_buf = torch::empty({TN * U}, opts_f64);
+
+        const uint8_t* G_ptr = G.data_ptr<uint8_t>();
+        const double* P_ptr = P.data_ptr<double>();
+        double* XtX_ptr = XtX.data_ptr<double>();
+
+        for (int64_t n0 = 0; n0 < N; n0 += TN) {
+            const int tn = (int)std::min<int64_t>(TN, N - n0);
+            auto Qt_tile = Qt.narrow(1, n0, tn);  // (K, tn) zero-copy
+            auto Xtz_f32 = Xtz_f32_buf.narrow(0, 0, (int64_t)tn * K).view({tn, K});
+            auto XtX_f32 = XtX_f32_buf.narrow(0, 0, (int64_t)tn * U).view({tn, U});
+            auto Xtz_acc = Xtz_acc_buf.narrow(0, 0, (int64_t)tn * K).view({tn, K});
+            auto XtX_acc = XtX_acc_buf.narrow(0, 0, (int64_t)tn * U).view({tn, U});
+            Xtz_acc.zero_();
+            XtX_acc.zero_();
+
+            for (int64_t m0 = 0; m0 < m_count; m0 += TM) {
+                const int tm = (int)std::min<int64_t>(TM, m_count - m0);
+                auto Pf = Pf_buf.narrow(0, 0, (int64_t)tm * K).view({tm, K});
+                auto Of = Of_buf.narrow(0, 0, (int64_t)tm * K).view({tm, K});
+                auto PP = PP_buf.narrow(0, 0, (int64_t)tm * U).view({tm, U});
+                auto OO = OO_buf.narrow(0, 0, (int64_t)tm * U).view({tm, U});
+                auto H = H_buf.narrow(0, 0, (int64_t)tm * tn).view({tm, tn});
+                auto OmH = OmH_buf.narrow(0, 0, (int64_t)tm * tn).view({tm, tn});
+                auto W1 = W1_buf.narrow(0, 0, (int64_t)tm * tn).view({tm, tn});
+                auto W2 = W2_buf.narrow(0, 0, (int64_t)tm * tn).view({tm, tn});
+
+                const unsigned po_blocks = (unsigned)(((int64_t)tm * K + 255) / 256);
+                prep_po_tile_kernel<<<po_blocks, 256, 0, stream>>>(
+                    P_ptr, m_start + m0, tm, Ki, Pf.data_ptr<float>(), Of.data_ptr<float>());
+                pack_utri_po_kernel<<<dim3((unsigned)((U + 255) / 256), (unsigned)tm), 256, 0, stream>>>(
+                    Pf.data_ptr<float>(), Of.data_ptr<float>(), tm, Ki, U,
+                    PP.data_ptr<float>(), OO.data_ptr<float>());
+
+                at::mm_out(H, Pf, Qt_tile);
+                at::mm_out(OmH, Of, Qt_tile);
+
+                q_tile_weights_kernel<<<dim3((unsigned)((tn + 255) / 256), (unsigned)((tm + 3) / 4)), 256, 0, stream>>>(
+                    G_ptr, N, m0, tm, n0, tn,
+                    H.data_ptr<float>(), OmH.data_ptr<float>(),
+                    W1.data_ptr<float>(), W2.data_ptr<float>());
+
+                at::mm_out(Xtz_f32, H.t(), Pf);
+                Xtz_f32.addmm_(OmH.t(), Of);
+                Xtz_acc.add_(Xtz_f32);
+
+                at::mm_out(XtX_f32, W1.t(), PP);
+                XtX_f32.addmm_(W2.t(), OO);
+                XtX_acc.add_(XtX_f32);
+            }
+
+            Xtz.narrow(0, n0, tn).add_(Xtz_acc);
+            unpack_utri_sym_kernel<<<dim3((unsigned)((U + 255) / 256), (unsigned)tn), 256, 0, stream>>>(
+                XtX_acc.data_ptr<double>(), tn, Ki, U, true, XtX_ptr + n0 * K * K);
+        }
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2040,31 +2118,74 @@ void p_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
         FK_DISPATCH_K(K, LAUNCH_P);
 #undef LAUNCH_P
     } else {
-        const int KP = (int)(((K + GEN_BK - 1) / GEN_BK) * GEN_BK);
-        const int nb = KP / GEN_BK;
-        const int n_hb = nb * (nb + 1) / 2;
-        const int tn = pick_gen_p_tn(KP);
-        const int gw = tn / 4 + 1;
-        const size_t smem_bytes = (size_t)(tn * KP + PO_RB * gw) * sizeof(float);
-        TORCH_CHECK(smem_bytes <= 48 * 1024, "K=", K, " exceeds shared memory limit for p_grad_hess");
-        const int64_t n_snp_blk = ((m_count + 3) / 4 + PO_RB - 1) / PO_RB;
-        const int64_t bx = n_snp_blk * n_hb;
-        const int64_t n_tiles = (N + tn - 1) / tn;
-        const int sms = sm_count(G);
-        int64_t ny = std::max<int64_t>(1, std::min<int64_t>(n_tiles, ((int64_t)sms * 8 + bx - 1) / bx));
-        const int64_t tpc = (n_tiles + ny - 1) / ny;
-        ny = (n_tiles + tpc - 1) / tpc;
-        if (ny > 1) {
-            XtX.narrow(0, m_start, m_count).zero_();
-            Xtz.narrow(0, m_start, m_count).zero_();
+        const NoTF32Guard no_tf32;
+        const int Ki = (int)K;
+        const int U = Ki * (Ki + 1) / 2;
+        int64_t max_tm = std::max<int64_t>(256, std::min<int64_t>(2048, (64LL * 1024 * 1024) / (12LL * U)));
+        max_tm = (max_tm / 4) * 4;
+        const int64_t TM = std::min<int64_t>(m_count, max_tm);
+        const int64_t TN = std::min<int64_t>(N, 4096);
+        auto opts_f32 = Qt.options();
+        auto opts_f64 = P.options();
+
+        auto Pf_buf = torch::empty({TM * K}, opts_f32);
+        auto Of_buf = torch::empty({TM * K}, opts_f32);
+        auto QQ_buf = torch::empty({TN * U}, opts_f32);
+        auto H_buf = torch::empty({TM * TN}, opts_f32);
+        auto OmH_buf = torch::empty({TM * TN}, opts_f32);
+        auto Xtz_f32_buf = torch::empty({TM * K}, opts_f32);
+        auto XtX_f32_buf = torch::empty({TM * U}, opts_f32);
+        auto Xtz_acc_buf = torch::empty({TM * K}, opts_f64);
+        auto XtX_acc_buf = torch::empty({TM * U}, opts_f64);
+
+        const uint8_t* G_ptr = G.data_ptr<uint8_t>();
+        const double* P_ptr = P.data_ptr<double>();
+        const float* Qt_ptr = Qt.data_ptr<float>();
+        double* XtX_ptr = XtX.data_ptr<double>();
+
+        for (int64_t m0 = 0; m0 < m_count; m0 += TM) {
+            const int tm = (int)std::min<int64_t>(TM, m_count - m0);
+            auto Pf = Pf_buf.narrow(0, 0, (int64_t)tm * K).view({tm, K});
+            auto Of = Of_buf.narrow(0, 0, (int64_t)tm * K).view({tm, K});
+            auto Xtz_f32 = Xtz_f32_buf.narrow(0, 0, (int64_t)tm * K).view({tm, K});
+            auto XtX_f32 = XtX_f32_buf.narrow(0, 0, (int64_t)tm * U).view({tm, U});
+            auto Xtz_acc = Xtz_acc_buf.narrow(0, 0, (int64_t)tm * K).view({tm, K});
+            auto XtX_acc = XtX_acc_buf.narrow(0, 0, (int64_t)tm * U).view({tm, U});
+            Xtz_acc.zero_();
+            XtX_acc.zero_();
+
+            const unsigned po_blocks = (unsigned)(((int64_t)tm * K + 255) / 256);
+            prep_po_tile_kernel<<<po_blocks, 256, 0, stream>>>(
+                P_ptr, m_start + m0, tm, Ki, Pf.data_ptr<float>(), Of.data_ptr<float>());
+
+            for (int64_t n0 = 0; n0 < N; n0 += TN) {
+                const int tn = (int)std::min<int64_t>(TN, N - n0);
+                auto Qt_tile = Qt.narrow(1, n0, tn);  // (K, tn) zero-copy
+                auto QQ = QQ_buf.narrow(0, 0, (int64_t)tn * U).view({tn, U});
+                auto H = H_buf.narrow(0, 0, (int64_t)tm * tn).view({tm, tn});
+                auto OmH = OmH_buf.narrow(0, 0, (int64_t)tm * tn).view({tm, tn});
+
+                at::mm_out(H, Pf, Qt_tile);
+                at::mm_out(OmH, Of, Qt_tile);
+
+                p_tile_weights_kernel<<<dim3((unsigned)((tn + 255) / 256), (unsigned)((tm + 3) / 4)), 256, 0, stream>>>(
+                    G_ptr, N, m0, tm, n0, tn,
+                    H.data_ptr<float>(), OmH.data_ptr<float>());
+
+                pack_utri_qt_kernel<<<dim3((unsigned)((U + 255) / 256), (unsigned)tn), 256, 0, stream>>>(
+                    Qt_ptr, N, n0, tn, Ki, U, QQ.data_ptr<float>());
+
+                at::mm_out(Xtz_f32, H, Qt_tile.t());
+                Xtz_acc.add_(Xtz_f32);
+
+                at::mm_out(XtX_f32, OmH, QQ);
+                XtX_acc.add_(XtX_f32);
+            }
+
+            Xtz.narrow(0, m_start + m0, tm).copy_(Xtz_acc);
+            unpack_utri_sym_kernel<<<dim3((unsigned)((U + 255) / 256), (unsigned)tm), 256, 0, stream>>>(
+                XtX_acc.data_ptr<double>(), tm, Ki, U, false, XtX_ptr + (m_start + m0) * K * K);
         }
-        auto Pf = P.to(torch::kFloat32).contiguous();
-        auto Of = (1.0 - P).to(torch::kFloat32).contiguous();
-        dim3 grid((unsigned)bx, (unsigned)ny);
-        p_pass_generic_kernel<<<grid, 128, smem_bytes, stream>>>(
-            G.data_ptr<uint8_t>(), Pf.data_ptr<float>(), Of.data_ptr<float>(), Qt.data_ptr<float>(),
-            N, (int)K, KP, tn, m_start, m_count, (int)tpc,
-            XtX.data_ptr<double>(), Xtz.data_ptr<double>());
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2289,6 +2410,160 @@ void freq(const torch::Tensor& G, int64_t m_start, int64_t m_count, torch::Tenso
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void cv_row_counts(const torch::Tensor& G, int64_t m_start, int64_t m_count, torch::Tensor counts) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(counts.is_cuda() && counts.scalar_type() == torch::kInt64 && counts.is_contiguous(), "counts must be contiguous CUDA int64");
+    TORCH_CHECK(m_start % 4 == 0, "m_start must be a multiple of 4");
+    if (m_count <= 0) return;
+    TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
+    TORCH_CHECK(counts.numel() >= m_start + m_count, "counts tensor too small");
+    const int64_t N = G.size(1);
+    const int64_t n_rows = (m_count + 3) / 4;
+    const unsigned blocks = (unsigned)std::min<int64_t>((n_rows + 7) / 8, (int64_t)sm_count(G) * 32);
+    cv_row_counts_kernel<<<std::max(1u, blocks), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        G.data_ptr<uint8_t>(), N, m_start, m_count, counts.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_compact_non_missing_i32(const torch::Tensor& G, const torch::Tensor& row_offsets,
+                                int64_t m_start, int64_t m_count, torch::Tensor out) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(row_offsets.is_cuda() && row_offsets.scalar_type() == torch::kInt64 && row_offsets.is_contiguous(),
+                "row_offsets must be contiguous CUDA int64");
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kInt32 && out.is_contiguous(),
+                "out must be contiguous CUDA int32");
+    TORCH_CHECK(m_start % 4 == 0, "m_start must be a multiple of 4");
+    if (m_count <= 0 || out.numel() == 0) return;
+    TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
+    TORCH_CHECK(row_offsets.numel() >= m_start + m_count, "row_offsets tensor too small");
+    const int64_t N = G.size(1);
+    const unsigned blocks = (unsigned)std::min<int64_t>((m_count + 7) / 8, (int64_t)sm_count(G) * 32);
+    cv_compact_non_missing_i32_kernel<<<std::max(1u, blocks), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        G.data_ptr<uint8_t>(), row_offsets.data_ptr<int64_t>(), N, m_start, m_count, out.data_ptr<int32_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_mask_entries(torch::Tensor G, const torch::Tensor& flat_entries, torch::Tensor saved_values) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(flat_entries.is_cuda() && flat_entries.is_contiguous(), "flat_entries must be contiguous CUDA tensor");
+    TORCH_CHECK(saved_values.is_cuda() && saved_values.scalar_type() == torch::kUInt8 && saved_values.is_contiguous(),
+                "saved_values must be contiguous CUDA uint8");
+    const int64_t n_entries = flat_entries.numel();
+    TORCH_CHECK(saved_values.numel() >= n_entries, "saved_values tensor too small");
+    if (n_entries == 0) return;
+    const int64_t N = G.size(1);
+    const unsigned blocks = (unsigned)std::min<int64_t>((n_entries + 255) / 256, (int64_t)sm_count(G) * 32);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (flat_entries.scalar_type() == torch::kInt32) {
+        cv_mask_entries_kernel<int32_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            G.data_ptr<uint8_t>(), flat_entries.data_ptr<int32_t>(), saved_values.data_ptr<uint8_t>(), n_entries, N);
+    } else if (flat_entries.scalar_type() == torch::kInt64) {
+        cv_mask_entries_kernel<int64_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            G.data_ptr<uint8_t>(), flat_entries.data_ptr<int64_t>(), saved_values.data_ptr<uint8_t>(), n_entries, N);
+    } else {
+        TORCH_CHECK(false, "flat_entries must be int32 or int64");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_restore_entries(torch::Tensor G, const torch::Tensor& flat_entries, const torch::Tensor& saved_values) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(flat_entries.is_cuda() && flat_entries.is_contiguous(), "flat_entries must be contiguous CUDA tensor");
+    TORCH_CHECK(saved_values.is_cuda() && saved_values.scalar_type() == torch::kUInt8 && saved_values.is_contiguous(),
+                "saved_values must be contiguous CUDA uint8");
+    const int64_t n_entries = flat_entries.numel();
+    TORCH_CHECK(saved_values.numel() >= n_entries, "saved_values tensor too small");
+    if (n_entries == 0) return;
+    const int64_t N = G.size(1);
+    const unsigned blocks = (unsigned)std::min<int64_t>((n_entries + 255) / 256, (int64_t)sm_count(G) * 32);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (flat_entries.scalar_type() == torch::kInt32) {
+        cv_restore_entries_kernel<int32_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            G.data_ptr<uint8_t>(), flat_entries.data_ptr<int32_t>(), saved_values.data_ptr<uint8_t>(), n_entries, N);
+    } else if (flat_entries.scalar_type() == torch::kInt64) {
+        cv_restore_entries_kernel<int64_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            G.data_ptr<uint8_t>(), flat_entries.data_ptr<int64_t>(), saved_values.data_ptr<uint8_t>(), n_entries, N);
+    } else {
+        TORCH_CHECK(false, "flat_entries must be int32 or int64");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_deviance_entries(const torch::Tensor& saved_values, const torch::Tensor& flat_entries,
+                         const torch::Tensor& P, const torch::Tensor& Q, int64_t N, torch::Tensor out) {
+    TORCH_CHECK(saved_values.is_cuda() && saved_values.scalar_type() == torch::kUInt8 && saved_values.is_contiguous(),
+                "saved_values must be contiguous CUDA uint8");
+    TORCH_CHECK(flat_entries.is_cuda() && flat_entries.is_contiguous(),
+                "flat_entries must be contiguous CUDA tensor");
+    TORCH_CHECK(P.is_cuda() && P.scalar_type() == torch::kFloat64 && P.is_contiguous(),
+                "P must be contiguous CUDA float64");
+    TORCH_CHECK(Q.is_cuda() && Q.scalar_type() == torch::kFloat64 && Q.is_contiguous(),
+                "Q must be contiguous CUDA float64");
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kFloat64 && out.numel() >= 1,
+                "out must be CUDA float64");
+    const int64_t n_entries = flat_entries.numel();
+    TORCH_CHECK(saved_values.numel() >= n_entries, "saved_values tensor too small");
+    TORCH_CHECK(P.size(1) == Q.size(1) && Q.size(0) == N, "P/Q shape mismatch");
+    if (n_entries == 0) return;
+    const int K = (int)P.size(1);
+    const unsigned blocks = (unsigned)std::min<int64_t>((n_entries + 255) / 256, (int64_t)sm_count(P) * 32);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (flat_entries.scalar_type() == torch::kInt32) {
+        cv_deviance_entries_kernel<int32_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            saved_values.data_ptr<uint8_t>(), flat_entries.data_ptr<int32_t>(),
+            P.data_ptr<double>(), Q.data_ptr<double>(), n_entries, N, K, out.data_ptr<double>());
+    } else if (flat_entries.scalar_type() == torch::kInt64) {
+        cv_deviance_entries_kernel<int64_t><<<std::max(1u, blocks), 256, 0, stream>>>(
+            saved_values.data_ptr<uint8_t>(), flat_entries.data_ptr<int64_t>(),
+            P.data_ptr<double>(), Q.data_ptr<double>(), n_entries, N, K, out.data_ptr<double>());
+    } else {
+        TORCH_CHECK(false, "flat_entries must be int32 or int64");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_mask_hash(torch::Tensor G, int64_t m_start, int64_t m_count,
+                  int64_t seed, int64_t n_folds, int64_t fold, torch::Tensor masked_count) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(masked_count.is_cuda() && masked_count.scalar_type() == torch::kInt64 && masked_count.numel() >= 1,
+                "masked_count must be CUDA int64");
+    TORCH_CHECK(m_start % 4 == 0, "m_start must be a multiple of 4");
+    TORCH_CHECK(n_folds >= 1 && fold >= 0 && fold < n_folds, "invalid fold / n_folds");
+    const int64_t N = G.size(1);
+    if (m_count <= 0 || N <= 0) return;
+    TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
+    const int64_t total_bytes = ((m_count + 3) / 4) * N;
+    const unsigned blocks = (unsigned)std::min<int64_t>((total_bytes + 255) / 256, (int64_t)sm_count(G) * 32);
+    cv_mask_hash_kernel<<<std::max(1u, blocks), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        G.data_ptr<uint8_t>(), N, m_start, m_count,
+        (uint64_t)seed, (uint64_t)n_folds, (uint64_t)fold,
+        masked_count.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void cv_deviance_hash(const torch::Tensor& G, const torch::Tensor& P, const torch::Tensor& Q,
+                      int64_t m_start, int64_t m_count, int64_t seed, int64_t n_folds,
+                      int64_t fold, torch::Tensor out) {
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kUInt8 && G.is_contiguous(), "G must be contiguous CUDA uint8");
+    TORCH_CHECK(P.is_cuda() && P.scalar_type() == torch::kFloat64 && P.is_contiguous(), "P must be contiguous CUDA float64");
+    TORCH_CHECK(Q.is_cuda() && Q.scalar_type() == torch::kFloat64 && Q.is_contiguous(), "Q must be contiguous CUDA float64");
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kFloat64 && out.numel() >= 1, "out must be CUDA float64");
+    TORCH_CHECK(m_start % 4 == 0, "m_start must be a multiple of 4");
+    TORCH_CHECK(n_folds >= 1 && fold >= 0 && fold < n_folds, "invalid fold / n_folds");
+    const int64_t N = G.size(1);
+    if (m_count <= 0 || N <= 0) return;
+    TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
+    TORCH_CHECK(P.size(1) == Q.size(1) && Q.size(0) == N, "P/Q shape mismatch");
+    const int K = (int)P.size(1);
+    const int64_t total_bytes = ((m_count + 3) / 4) * N;
+    const unsigned blocks = (unsigned)std::min<int64_t>((total_bytes + 255) / 256, (int64_t)sm_count(G) * 32);
+    cv_deviance_hash_kernel<<<std::max(1u, blocks), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        G.data_ptr<uint8_t>(), P.data_ptr<double>(), Q.data_ptr<double>(),
+        N, K, m_start, m_count, (uint64_t)seed, (uint64_t)n_folds, (uint64_t)fold,
+        out.data_ptr<double>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 TORCH_LIBRARY(fused_kernel, m) {
     m.def("freq(Tensor G, int m_start, int m_count, Tensor(a!) f) -> ()");
     m.def("svd_xv(Tensor G, Tensor f, Tensor scale, Tensor V, int m_start, int m_count, Tensor(a!) out) -> ()");
@@ -2297,6 +2572,13 @@ TORCH_LIBRARY(fused_kernel, m) {
     m.def("p_grad_hess(Tensor G, Tensor P, Tensor Qt, int m_start, int m_count, Tensor(a!) XtX, Tensor(b!) Xtz) -> ()");
     m.def("loglik(Tensor G, Tensor P, Tensor Qt, int m_start, int m_count, Tensor(a!) out) -> ()");
     m.def("em_stats(Tensor G, Tensor P, Tensor Qt, int m_start, int m_count, Tensor(a!) A, Tensor(b!) B, Tensor(c!) T, Tensor(d!) C) -> ()");
+    m.def("cv_row_counts(Tensor G, int m_start, int m_count, Tensor(a!) counts) -> ()");
+    m.def("cv_compact_non_missing_i32(Tensor G, Tensor row_offsets, int m_start, int m_count, Tensor(a!) out) -> ()");
+    m.def("cv_mask_entries(Tensor(a!) G, Tensor flat_entries, Tensor(b!) saved_values) -> ()");
+    m.def("cv_restore_entries(Tensor(a!) G, Tensor flat_entries, Tensor saved_values) -> ()");
+    m.def("cv_deviance_entries(Tensor saved_values, Tensor flat_entries, Tensor P, Tensor Q, int N, Tensor(a!) out) -> ()");
+    m.def("cv_mask_hash(Tensor(a!) G, int m_start, int m_count, int seed, int n_folds, int fold, Tensor(b!) masked_count) -> ()");
+    m.def("cv_deviance_hash(Tensor G, Tensor P, Tensor Q, int m_start, int m_count, int seed, int n_folds, int fold, Tensor(a!) out) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(fused_kernel, CUDA, m) {
@@ -2307,6 +2589,13 @@ TORCH_LIBRARY_IMPL(fused_kernel, CUDA, m) {
     m.impl("p_grad_hess", TORCH_FN(p_grad_hess));
     m.impl("loglik", TORCH_FN(loglik));
     m.impl("em_stats", TORCH_FN(em_stats));
+    m.impl("cv_row_counts", TORCH_FN(cv_row_counts));
+    m.impl("cv_compact_non_missing_i32", TORCH_FN(cv_compact_non_missing_i32));
+    m.impl("cv_mask_entries", TORCH_FN(cv_mask_entries));
+    m.impl("cv_restore_entries", TORCH_FN(cv_restore_entries));
+    m.impl("cv_deviance_entries", TORCH_FN(cv_deviance_entries));
+    m.impl("cv_mask_hash", TORCH_FN(cv_mask_hash));
+    m.impl("cv_deviance_hash", TORCH_FN(cv_deviance_hash));
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}
