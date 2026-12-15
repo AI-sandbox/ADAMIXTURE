@@ -824,7 +824,7 @@ def manage_gpu_memory(
         N (int): Number of individuals.
         K (int): Number of ancestral populations.
         chunk_size (int): Expected batch size for computations.
-        algorithm (str): Optimizer name ("adamem", "brqn", or "sqpjump").
+        algorithm (str): Optimizer name ("adamem", "brqn", "sqpjump" or "sqpmom").
         q_hist (int): ZAL-QN history depth used by "brqn".
         include_initialization (bool): Whether to include SVD/ALS initialization buffers.
 
@@ -884,9 +884,10 @@ def manage_gpu_memory(
             optimizer_total = (hessian_total + qn_history_total + parameter_total
                                + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32
                                + gemm_scratch_bytes(K))
-        elif algorithm == 'sqpjump':
+        elif algorithm in ('sqpjump', 'sqpmom'):
             hessian_total = ((M + N) * K * K + (M + N) * K) * bytes_per_float64
-            # 5 flat iterates + 2 * depth (default 1) secant columns + SQP outputs + float32 Q copies
+            # sqpjump: 5 flat iterates + 2 * depth (default 1) secant columns;
+            # sqpmom: 6 flat iterates. Plus SQP outputs and float32 Q copies.
             parameter_total = 7 * dim * bytes_per_float64
             optimizer_total = (hessian_total + parameter_total
                                + 2 * dim * bytes_per_float64 + 4 * N * K * bytes_per_float32
@@ -904,7 +905,7 @@ def manage_gpu_memory(
             + (6 * chunk_rows * N * bytes_per_float64)
             + chunk_uint8
         )
-    elif algorithm in ('brqn', 'sqpjump'):
+    elif algorithm in ('brqn', 'sqpjump', 'sqpmom'):
         # SQP + ZAL-QN peak memory (float64 on CUDA):
         # Hessian/gradient buffers, QN history, current/next/best parameter
         # vectors, and chunk temporaries from the P/Q SQP updates.
