@@ -15,6 +15,53 @@ logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
 log = logging.getLogger(__name__)
 
 
+# ── Orientation helpers ───────────────────────────────────────────────────────
+#
+# A genotype count is only defined relative to an allele: G counts either A1 or
+# A2, and the reader flips the whole matrix when its mean dosage is >= 0.5. A P
+# matrix is the frequency of one specific allele, so projecting G against P is
+# only meaningful when G and P count the same allele. The model is invariant
+# under the joint complement (G -> 2 - G, P -> 1 - P), so the orientation is
+# decided by fit: whichever of P or 1 - P explains G better.
+
+def _projection_residual(Q: np.ndarray, B: np.ndarray, A: np.ndarray) -> float:
+    """
+    Description:
+    Sum over samples of ||g_n / 2 - P q_n||^2 up to a term that is the same for
+    both orientations (sum_j g_jn^2 / 4), so values are comparable across
+    orientations for the same genotypes.
+
+    Args:
+        Q (np.ndarray): Ancestry estimates (N x K), rows on the simplex.
+        B (np.ndarray): 0.5 * G^T P for the orientation being scored (N x K).
+        A (np.ndarray): P^T P for the orientation being scored (K x K).
+
+    Returns:
+        float: Residual proxy (lower is a better fit).
+    """
+    return float(np.sum(-2.0 * np.sum(B * Q, axis=1) + np.sum((Q @ A) * Q, axis=1)))
+
+
+def _solve_simplex_cpu(A: np.ndarray, B: np.ndarray, N: int, K: int) -> np.ndarray:
+    """
+    Description:
+    Exact BVLS solve of A q = B on [0, 1] per sample, then normalisation onto the simplex.
+
+    Args:
+        A (np.ndarray): Covariance matrix (K x K).
+        B (np.ndarray): Right-hand sides (N x K).
+        N (int): Number of samples.
+        K (int): Number of populations.
+
+    Returns:
+        np.ndarray: Simplex-projected Q (N x K).
+    """
+    Q_out = np.empty((N, K), dtype=np.float64)
+    batch_bvls_bpp(A, B, Q_out, 0.0, 1.0)
+    tools.mapQ_d(Q_out, N, K)
+    return Q_out
+
+
 # ── CPU (NumPy / Cython) Chunked ALS Projection ───────────────────────────────
 
 def optimize_projection_cpu(
@@ -25,6 +72,7 @@ def optimize_projection_cpu(
     K: int | None = None,
     M: int | None = None,
     N: int | None = None,
+    align_orientation: bool = True,
 ) -> np.ndarray:
     """
     Description:
@@ -43,6 +91,10 @@ def optimize_projection_cpu(
         K (int | None): Number of ancestral populations (inferred if None).
         M (int | None): Number of SNPs (inferred if None).
         N (int | None): Number of individuals (inferred if None).
+        align_orientation (bool): If True, also fit against 1 - P and keep the
+            orientation with the better fit. The orientation of G is set by the
+            reader and need not match the allele that P describes. Set False to
+            use P exactly as given.
 
     Returns:
         np.ndarray: Optimised ancestry-proportion matrix Q (N x K).
@@ -61,8 +113,10 @@ def optimize_projection_cpu(
     # 1. Covariance matrix A = P^T P (K x K)
     A_cov_P = np.ascontiguousarray(P.T @ P, dtype=np.float64)
 
-    # 2. Accumulate target B = 0.5 * G^T P in streaming chunks of SNPs
+    # 2. Accumulate target B = 0.5 * G^T P and per-sample dosage sums s = G^T 1
+    #    in streaming chunks of SNPs.
     B = np.zeros((N, K), dtype=np.float64)
+    s = np.zeros(N, dtype=np.float64)
     actual_chunk = min(chunk_size, M)
     chunk_buf = np.empty((actual_chunk, N), dtype=np.float32)
 
@@ -79,13 +133,26 @@ def optimize_projection_cpu(
             buf[missing] = 0.0
 
         B += 0.5 * (buf.T @ P[start:end])
+        s += buf.sum(axis=0, dtype=np.float64)
 
     B = np.ascontiguousarray(B, dtype=np.float64)
 
-    # 3. Exact BVLS solve on simplex
-    Q_out = np.empty((N, K), dtype=np.float64)
-    batch_bvls_bpp(A_cov_P, B, Q_out, 0.0, 1.0)
-    tools.mapQ_d(Q_out, N, K)
+    # 3. Exact BVLS solve on simplex, for P as given
+    Q_out = _solve_simplex_cpu(A_cov_P, B, N, K)
+
+    # 4. The genotype encoding is only defined up to a global complement (see
+    #    _projection_residual). Also fit against 1 - P, using 0.5 G^T (1 - P) =
+    #    0.5 s - B, and keep whichever orientation explains G better.
+    if align_orientation:
+        P_comp = 1.0 - P
+        A_comp = np.ascontiguousarray(P_comp.T @ P_comp, dtype=np.float64)
+        B_comp = np.ascontiguousarray(0.5 * s[:, None] - B, dtype=np.float64)
+        Q_comp = _solve_simplex_cpu(A_comp, B_comp, N, K)
+        rss_given = _projection_residual(Q_out, B, A_cov_P)
+        rss_comp = _projection_residual(Q_comp, B_comp, A_comp)
+        if rss_comp < rss_given:
+            log.info("    P orientation: genotype encoding matches 1 - P; projecting against 1 - P.")
+            Q_out = Q_comp
 
     if Q is not None:
         np.copyto(Q, Q_out)
@@ -107,6 +174,7 @@ def optimize_projection_gpu(
     N: int | None = None,
     device: "torch.device | None" = None,
     threads_per_block: int | None = None,
+    align_orientation: bool = True,
 ) -> "torch.Tensor":
     """
     Description:
@@ -128,6 +196,8 @@ def optimize_projection_gpu(
         N (int | None): Number of individuals (inferred if None).
         device (torch.device | None): Computation device (CUDA or MPS).
         threads_per_block (int | None): Threads per block for kernels.
+        align_orientation (bool): If True, also fit against 1 - P and keep the better fit.
+            See optimize_projection_cpu.
 
     Returns:
         torch.Tensor: Optimised ancestry-proportion tensor Q on the target device.
@@ -151,11 +221,25 @@ def optimize_projection_gpu(
 
     P_work = P.to(dtype=torch.float32, device=device)
 
+    def _solve(A_t: "torch.Tensor", B_t: "torch.Tensor") -> "torch.Tensor":
+        """BVLS solve of A q = B on [0, 1], then clamp and row-normalise onto the simplex."""
+        B_solve = B_t.to(dtype=dtype).contiguous()
+        if device.type == "mps":
+            from .utils_c import metal
+            Q_t = metal.batch_bvls_bpp_mps(A_t, B_solve, 0.0, 1.0)
+        else:
+            Q_t = torch.ops.bvls_kernel.batch_bvls_bpp_cuda(A_t, B_solve, 0.0, 1.0)
+        Q_t.clamp_(min=1e-5, max=1.0 - 1e-5)
+        Q_t.div_(Q_t.sum(dim=1, keepdim=True))
+        return Q_t
+
     # 1. Covariance matrix A = P^T P (K x K)
     A_cov_P = torch.matmul(P_work.t(), P_work).to(dtype=dtype).contiguous()
 
-    # 2. Accumulate target B = 0.5 * G^T P in streaming chunks of SNPs
+    # 2. Accumulate target B = 0.5 * G^T P and per-sample dosage sums s = G^T 1
+    #    in streaming chunks of SNPs
     B = torch.zeros((N, K), dtype=torch.float32, device=device)
+    s = torch.zeros((N,), dtype=torch.float32, device=device)
     unpacker = utils.get_unpacker(device, threads_per_block)
 
     n_batches = int(np.ceil(M / chunk_size))
@@ -173,19 +257,24 @@ def optimize_projection_gpu(
             buf[missing] = 0.0
 
         B += 0.5 * torch.matmul(buf.t(), P_work[start:end])
+        s += buf.sum(dim=0)
 
-    # 3. Exact BVLS solve on target device
-    B_solve = B.to(dtype=dtype).contiguous()
-    if device.type == "mps":
-        from .utils_c import metal
-        Q_out = metal.batch_bvls_bpp_mps(A_cov_P, B_solve, 0.0, 1.0)
-    else:
-        Q_out = torch.ops.bvls_kernel.batch_bvls_bpp_cuda(A_cov_P, B_solve, 0.0, 1.0)
+    # 3. Exact BVLS solve on target device, for P as given
+    Q_out = _solve(A_cov_P, B)
 
-    # Project onto simplex (clamp and row normalize)
-    Q_out.clamp_(min=1e-5, max=1.0 - 1e-5)
-    row_sums = Q_out.sum(dim=1, keepdim=True)
-    Q_out.div_(row_sums)
+    # 4. Orientation: also fit against 1 - P (see _projection_residual) and keep the better fit
+    if align_orientation:
+        P_comp = 1.0 - P_work
+        A_comp = torch.matmul(P_comp.t(), P_comp).to(dtype=dtype).contiguous()
+        B_comp = 0.5 * s[:, None] - B
+        Q_comp = _solve(A_comp, B_comp)
+        rss_given = _projection_residual(
+            Q_out.double().cpu().numpy(), B.double().cpu().numpy(), A_cov_P.double().cpu().numpy())
+        rss_comp = _projection_residual(
+            Q_comp.double().cpu().numpy(), B_comp.double().cpu().numpy(), A_comp.double().cpu().numpy())
+        if rss_comp < rss_given:
+            log.info("    P orientation: genotype encoding matches 1 - P; projecting against 1 - P.")
+            Q_out = Q_comp
 
     if device.type == "mps":
         torch.mps.synchronize()
