@@ -23,7 +23,15 @@
 #include <cstdlib>
 #include <algorithm>
 
-#define FK_SPECIALIZED_MAX_K 16
+// Largest K served by the specialized (compile-time K) kernels of each pass; larger K use the
+// generic runtime-K kernels. The grad/Hess kernels keep K(K+1)/2 Hessian accumulators per thread
+// in registers, so they spill and fall behind the generic GEMM path past these K (RTX 4090
+// laptop, 10k x 100k: Q 2.3-3.2x faster at K=17-19 and 1.3x at K=20; P 1.3-3x at K=17-19). The
+// log-likelihood and EM-statistics kernels keep O(K) per thread and stay 2-4x faster.
+#define FK_MAX_K_Q 20
+#define FK_MAX_K_P 19
+#define FK_MAX_K_LL 32
+#define FK_MAX_K_EM 32
 
 namespace {
 
@@ -912,10 +920,10 @@ svd_xtu_ni_kernel(const uint8_t* __restrict__ G, const float* __restrict__ f,
 }
 
 // --------------------------------------------------------------------------------
-// Generic runtime-K kernels (K > 16) and runtime-L SVD kernels (L > 64).
+// Generic runtime-K kernels (K above the FK_MAX_K_* limits) and runtime-L SVD kernels (L > 64).
 //
-// Specialized templates above cover 1 <= K <= 16 (and L <= 64) with everything in
-// registers. For larger K:
+// Specialized templates above keep everything in registers for K up to the per-kernel
+// FK_MAX_K_* limits (and L <= 64). For larger K:
 // - q_grad_hess and p_grad_hess use a tiled cuBLAS FP32 SGEMM backend with tiny
 //   elementwise weight and upper-triangle pack/unpack kernels, accumulating tile
 //   products in float64. This avoids recomputing H = P Q^T across Hessian blocks
@@ -1923,7 +1931,7 @@ int sm_count(const torch::Tensor& t) {
 
 // Pick a SNP range per block so the 2-D grid has enough blocks, bounded so the
 // float32 per-thread partial sums stay short. Always a multiple of TILE (and 4).
-// The K > 16 gradient / Hessian path runs float32 cuBLAS GEMMs through at::mm_out, which
+// The generic (K > FK_MAX_K_Q / FK_MAX_K_P) gradient / Hessian path runs float32 cuBLAS GEMMs through at::mm_out, which
 // would follow torch's global TF32 switch (allow_tf32 / set_float32_matmul_precision).
 // Hold full FP32 for the duration of the call and restore the caller's setting.
 struct NoTF32Guard {
@@ -1964,17 +1972,127 @@ void check_inputs(const torch::Tensor& G, const torch::Tensor& P, const torch::T
     TORCH_CHECK(G.size(0) * 4 >= m_count, "G has too few packed rows for m_count");
 }
 
-#define FK_DISPATCH_K(K, MACRO)                                         \
-    switch (K) {                                                          \
-        case 1: MACRO(1); break;  case 2: MACRO(2); break;                \
-        case 3: MACRO(3); break;  case 4: MACRO(4); break;                \
-        case 5: MACRO(5); break;  case 6: MACRO(6); break;                \
-        case 7: MACRO(7); break;  case 8: MACRO(8); break;                \
-        case 9: MACRO(9); break;  case 10: MACRO(10); break;              \
-        case 11: MACRO(11); break; case 12: MACRO(12); break;             \
-        case 13: MACRO(13); break; case 14: MACRO(14); break;             \
-        case 15: MACRO(15); break; case 16: MACRO(16); break;             \
-        default: TORCH_CHECK(false, "unsupported K");                     \
+#define FK_DISPATCH_K_Q(K, MACRO)               \
+    switch (K) {                            \
+    case 1: MACRO(1); break;            \
+    case 2: MACRO(2); break;            \
+    case 3: MACRO(3); break;            \
+    case 4: MACRO(4); break;            \
+    case 5: MACRO(5); break;            \
+    case 6: MACRO(6); break;            \
+    case 7: MACRO(7); break;            \
+    case 8: MACRO(8); break;            \
+    case 9: MACRO(9); break;            \
+    case 10: MACRO(10); break;          \
+    case 11: MACRO(11); break;          \
+    case 12: MACRO(12); break;          \
+    case 13: MACRO(13); break;          \
+    case 14: MACRO(14); break;          \
+    case 15: MACRO(15); break;          \
+    case 16: MACRO(16); break;          \
+    case 17: MACRO(17); break;          \
+    case 18: MACRO(18); break;          \
+    case 19: MACRO(19); break;          \
+    case 20: MACRO(20); break;          \
+    default: TORCH_CHECK(false, "unsupported K");\
+    }
+
+#define FK_DISPATCH_K_P(K, MACRO)               \
+    switch (K) {                            \
+    case 1: MACRO(1); break;            \
+    case 2: MACRO(2); break;            \
+    case 3: MACRO(3); break;            \
+    case 4: MACRO(4); break;            \
+    case 5: MACRO(5); break;            \
+    case 6: MACRO(6); break;            \
+    case 7: MACRO(7); break;            \
+    case 8: MACRO(8); break;            \
+    case 9: MACRO(9); break;            \
+    case 10: MACRO(10); break;          \
+    case 11: MACRO(11); break;          \
+    case 12: MACRO(12); break;          \
+    case 13: MACRO(13); break;          \
+    case 14: MACRO(14); break;          \
+    case 15: MACRO(15); break;          \
+    case 16: MACRO(16); break;          \
+    case 17: MACRO(17); break;          \
+    case 18: MACRO(18); break;          \
+    case 19: MACRO(19); break;          \
+    default: TORCH_CHECK(false, "unsupported K");\
+    }
+
+#define FK_DISPATCH_K_LL(K, MACRO)              \
+    switch (K) {                            \
+    case 1: MACRO(1); break;            \
+    case 2: MACRO(2); break;            \
+    case 3: MACRO(3); break;            \
+    case 4: MACRO(4); break;            \
+    case 5: MACRO(5); break;            \
+    case 6: MACRO(6); break;            \
+    case 7: MACRO(7); break;            \
+    case 8: MACRO(8); break;            \
+    case 9: MACRO(9); break;            \
+    case 10: MACRO(10); break;          \
+    case 11: MACRO(11); break;          \
+    case 12: MACRO(12); break;          \
+    case 13: MACRO(13); break;          \
+    case 14: MACRO(14); break;          \
+    case 15: MACRO(15); break;          \
+    case 16: MACRO(16); break;          \
+    case 17: MACRO(17); break;          \
+    case 18: MACRO(18); break;          \
+    case 19: MACRO(19); break;          \
+    case 20: MACRO(20); break;          \
+    case 21: MACRO(21); break;          \
+    case 22: MACRO(22); break;          \
+    case 23: MACRO(23); break;          \
+    case 24: MACRO(24); break;          \
+    case 25: MACRO(25); break;          \
+    case 26: MACRO(26); break;          \
+    case 27: MACRO(27); break;          \
+    case 28: MACRO(28); break;          \
+    case 29: MACRO(29); break;          \
+    case 30: MACRO(30); break;          \
+    case 31: MACRO(31); break;          \
+    case 32: MACRO(32); break;          \
+    default: TORCH_CHECK(false, "unsupported K");\
+    }
+
+#define FK_DISPATCH_K_EM(K, MACRO)              \
+    switch (K) {                            \
+    case 1: MACRO(1); break;            \
+    case 2: MACRO(2); break;            \
+    case 3: MACRO(3); break;            \
+    case 4: MACRO(4); break;            \
+    case 5: MACRO(5); break;            \
+    case 6: MACRO(6); break;            \
+    case 7: MACRO(7); break;            \
+    case 8: MACRO(8); break;            \
+    case 9: MACRO(9); break;            \
+    case 10: MACRO(10); break;          \
+    case 11: MACRO(11); break;          \
+    case 12: MACRO(12); break;          \
+    case 13: MACRO(13); break;          \
+    case 14: MACRO(14); break;          \
+    case 15: MACRO(15); break;          \
+    case 16: MACRO(16); break;          \
+    case 17: MACRO(17); break;          \
+    case 18: MACRO(18); break;          \
+    case 19: MACRO(19); break;          \
+    case 20: MACRO(20); break;          \
+    case 21: MACRO(21); break;          \
+    case 22: MACRO(22); break;          \
+    case 23: MACRO(23); break;          \
+    case 24: MACRO(24); break;          \
+    case 25: MACRO(25); break;          \
+    case 26: MACRO(26); break;          \
+    case 27: MACRO(27); break;          \
+    case 28: MACRO(28); break;          \
+    case 29: MACRO(29); break;          \
+    case 30: MACRO(30); break;          \
+    case 31: MACRO(31); break;          \
+    case 32: MACRO(32); break;          \
+    default: TORCH_CHECK(false, "unsupported K");\
     }
 
 constexpr int QTILE = 64;
@@ -1990,7 +2108,7 @@ void q_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
     check_inputs(G, P, Qt, m_start, m_count, K);
     const int64_t N = G.size(1);
     auto stream = at::cuda::getCurrentCUDAStream();
-    if (K <= FK_SPECIALIZED_MAX_K) {
+    if (K <= FK_MAX_K_Q) {
         const int ni = env_int("ADAMIXTURE_QNI", K <= 6 ? 2 : 1);
 #define LAUNCH_Q_NI(KK, NN) do {                                                                    \
             const int64_t bx = (N + 128 * NN - 1) / (128 * NN);                                     \
@@ -2001,7 +2119,7 @@ void q_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
                 m_count, spb, XtX.data_ptr<double>(), Xtz.data_ptr<double>());                      \
         } while (0)
 #define LAUNCH_Q(KK) do { if (ni >= 2) LAUNCH_Q_NI(KK, 2); else LAUNCH_Q_NI(KK, 1); } while (0)
-        FK_DISPATCH_K(K, LAUNCH_Q);
+        FK_DISPATCH_K_Q(K, LAUNCH_Q);
 #undef LAUNCH_Q
 #undef LAUNCH_Q_NI
     } else {
@@ -2105,7 +2223,7 @@ void p_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
     check_inputs(G, P, Qt, m_start, m_count, K);
     const int64_t N = G.size(1);
     auto stream = at::cuda::getCurrentCUDAStream();
-    if (K <= FK_SPECIALIZED_MAX_K) {
+    if (K <= FK_MAX_K_P) {
         const OwnGrid og = own_grid(m_count, N, sm_count(G));
         if (og.accumulate) {
             XtX.narrow(0, m_start, m_count).zero_();
@@ -2115,7 +2233,7 @@ void p_grad_hess(const torch::Tensor& G, const torch::Tensor& P, const torch::Te
         p_pass_own_kernel<KK><<<og.grid, 128, 0, stream>>>(                                         \
             G.data_ptr<uint8_t>(), P.data_ptr<double>(), Qt.data_ptr<float>(), N, m_start,          \
             m_count, og.tiles_per_chunk, XtX.data_ptr<double>(), Xtz.data_ptr<double>())
-        FK_DISPATCH_K(K, LAUNCH_P);
+        FK_DISPATCH_K_P(K, LAUNCH_P);
 #undef LAUNCH_P
     } else {
         const NoTF32Guard no_tf32;
@@ -2198,7 +2316,7 @@ void loglik(const torch::Tensor& G, const torch::Tensor& P, const torch::Tensor&
     check_inputs(G, P, Qt.narrow(0, 0, K).contiguous(), m_start, m_count, K);
     const int64_t N = G.size(1);
     auto stream = at::cuda::getCurrentCUDAStream();
-    if (K <= FK_SPECIALIZED_MAX_K) {
+    if (K <= FK_MAX_K_LL) {
         const int ni = env_int("ADAMIXTURE_LNI", K <= 8 ? 4 : 2);
 #define LAUNCH_L_NI(KK, NN) do {                                                                    \
             const int64_t bx = (N + 128 * NN - 1) / (128 * NN);                                     \
@@ -2212,7 +2330,7 @@ void loglik(const torch::Tensor& G, const torch::Tensor& P, const torch::Tensor&
             if (ni >= 4) LAUNCH_L_NI(KK, 4); else if (ni >= 2) LAUNCH_L_NI(KK, 2);                  \
             else LAUNCH_L_NI(KK, 1);                                                                \
         } while (0)
-        FK_DISPATCH_K(K, LAUNCH_L);
+        FK_DISPATCH_K_LL(K, LAUNCH_L);
 #undef LAUNCH_L
 #undef LAUNCH_L_NI
     } else {
@@ -2239,7 +2357,7 @@ void em_stats(const torch::Tensor& G, const torch::Tensor& P, const torch::Tenso
     auto stream = at::cuda::getCurrentCUDAStream();
     const int sms = sm_count(G);
     double* cptr = C.numel() > 0 ? C.data_ptr<double>() : nullptr;
-    if (K <= FK_SPECIALIZED_MAX_K) {
+    if (K <= FK_MAX_K_EM) {
         const OwnGrid og = own_grid(m_count, N, sms);
         if (og.accumulate) {
             Aout.narrow(0, m_start, m_count).zero_();
@@ -2260,7 +2378,7 @@ void em_stats(const torch::Tensor& G, const torch::Tensor& P, const torch::Tenso
                 m_count, og.tiles_per_chunk, Aout.data_ptr<double>(), Bout.data_ptr<double>());  \
             if (ni >= 2) LAUNCH_ET(KK, 2); else LAUNCH_ET(KK, 1);                                \
         } while (0)
-        FK_DISPATCH_K(K, LAUNCH_E);
+        FK_DISPATCH_K_EM(K, LAUNCH_E);
 #undef LAUNCH_E
 #undef LAUNCH_ET
     } else {
