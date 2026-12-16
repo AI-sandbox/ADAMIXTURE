@@ -269,9 +269,9 @@ def optimize_projection_gpu(
         B_comp = 0.5 * s[:, None] - B
         Q_comp = _solve(A_comp, B_comp)
         rss_given = _projection_residual(
-            Q_out.double().cpu().numpy(), B.double().cpu().numpy(), A_cov_P.double().cpu().numpy())
+            Q_out.cpu().double().numpy(), B.cpu().double().numpy(), A_cov_P.cpu().double().numpy())
         rss_comp = _projection_residual(
-            Q_comp.double().cpu().numpy(), B_comp.double().cpu().numpy(), A_comp.double().cpu().numpy())
+            Q_comp.cpu().double().numpy(), B_comp.cpu().double().numpy(), A_comp.cpu().double().numpy())
         if rss_comp < rss_given:
             log.info("    P orientation: genotype encoding matches 1 - P; projecting against 1 - P.")
             Q_out = Q_comp
