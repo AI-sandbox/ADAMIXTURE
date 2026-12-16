@@ -29,3 +29,7 @@ $ adamixture-project \
 | `--tol` | Convergence tolerance on mean change in Q (default: `1e-4`). |
 
 The output is a single `.Q` file (one row per sample, K columns). All `--plot`, `--labels`, `--labels2`, `--labels3`, and `--colors` flags work identically to the main `adamixture` command.
+
+## Allele orientation
+
+Each column of P gives the frequency of one allele per SNP. Which allele that is depends on the training run: the reader flips a whole genotype matrix when its mean dosage is at least 0.5, so a `.P` file can describe the A1 or the A2 allele from the `.bim`, and the choice can differ between runs. Projection does not rely on the orientation of P. It fits the target against both P and 1 − P and keeps the orientation that explains the genotypes better, so a `.P` in either orientation gives the same Q. The `align_orientation=False` argument of `adamixture.src.projection.optimize_projection_cpu` disables this and uses P exactly as given.
