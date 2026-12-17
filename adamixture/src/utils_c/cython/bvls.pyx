@@ -1,6 +1,7 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, initializedcheck=False, cdivision=True
 from cython.parallel import parallel, prange
 from libc.math cimport fabs, sqrt
+from libc.stdint cimport uint8_t
 from libc.stdlib cimport calloc, malloc, free
 cimport openmp as omp
 
@@ -488,6 +489,168 @@ cpdef void batch_bvls_bpp(double[:, ::1] A_cov, double[:, ::1] B_target, double[
                             &Out_mat[i0 + r, 0], K, aug, map_idx, F, U,
                             fixed_idx, flip_F, flip_U, b_subset, lower, upper,
                         )
+
+            free(ws)
+    finally:
+        adm_blas_end_single_thread(prev_blas)
+    if alloc_err:
+        raise MemoryError("Out of memory allocating BVLS thread workspace")
+
+
+cpdef void batch_cholesky_solve(double[:, :, ::1] A_stack, double[:, ::1] B_target,
+                               double[:, ::1] X_out, uint8_t[::1] failed):
+    """
+    Description:
+    Solves A_stack[i] x = B_target[i] for every i by Cholesky factorisation, in parallel.
+    Where A_stack[i] is not numerically positive definite (a pivot below 1e-12 times
+    its largest diagonal entry), failed[i] is set to 1 and X_out[i] is left undefined;
+    the caller solves those rows another way (pseudo-inverse).
+
+    Args:
+        A_stack (double[:, :, ::1]): Symmetric matrices (M x K x K).
+        B_target (double[:, ::1]): Right-hand sides (M x K).
+        X_out (double[:, ::1]): Solutions (M x K).
+        failed (uint8_t[::1]): Output flags (M).
+
+    Returns:
+        None
+    """
+    cdef int M = B_target.shape[0]
+    cdef int K = B_target.shape[1]
+    if M <= 0 or K <= 0:
+        return
+    cdef int r, i, j, k
+    cdef double s, dmax, tol
+    cdef double* L
+    cdef double* A
+    cdef double* x
+    cdef bint ok, pd
+    cdef int alloc_err = 0
+    cdef int* err_ptr = &alloc_err
+    with nogil, parallel():
+        L = <double*>malloc(<size_t>K * K * sizeof(double))
+        ok = (L != NULL)
+        if not ok:
+            err_ptr[0] = 1
+        for r in prange(M, schedule='static'):
+            if ok:
+                A = &A_stack[r, 0, 0]
+                x = &X_out[r, 0]
+                dmax = 0.0
+                for i in range(K):
+                    if A[i * K + i] > dmax:
+                        dmax = A[i * K + i]
+                tol = 1e-12 * dmax
+                pd = dmax > 0.0
+                # L L^T = A (lower triangle of L)
+                for j in range(K):
+                    if pd:
+                        s = A[j * K + j]
+                        for k in range(j):
+                            s = s - L[j * K + k] * L[j * K + k]
+                        if s <= tol:
+                            pd = False
+                        else:
+                            L[j * K + j] = sqrt(s)
+                            for i in range(j + 1, K):
+                                s = A[i * K + j]
+                                for k in range(j):
+                                    s = s - L[i * K + k] * L[j * K + k]
+                                L[i * K + j] = s / L[j * K + j]
+                if not pd:
+                    failed[r] = 1
+                else:
+                    failed[r] = 0
+                    for i in range(K):  # L y = b
+                        s = B_target[r, i]
+                        for k in range(i):
+                            s = s - L[i * K + k] * x[k]
+                        x[i] = s / L[i * K + i]
+                    for i in range(K - 1, -1, -1):  # L^T x = y
+                        s = x[i]
+                        for k in range(i + 1, K):
+                            s = s - L[k * K + i] * x[k]
+                        x[i] = s / L[i * K + i]
+        free(L)
+    if alloc_err:
+        raise MemoryError("Out of memory allocating Cholesky workspace")
+
+
+cpdef void batch_bvls_bpp_per_sample(double[:, :, ::1] A_stack, double[:, ::1] B_target,
+                                     double[:, ::1] X0, double[:, ::1] Out_mat,
+                                     double lower, double upper):
+    """
+    Description:
+    Solves BVLS for a batch of target vectors, each against its own covariance matrix
+    (as batch_bvls_bpp, which shares one matrix across the batch).
+
+    Args:
+        A_stack (double[:, :, ::1]): Covariance matrices (M x K x K), one per target.
+        B_target (double[:, ::1]): Batch of target vectors (M x K).
+        X0 (double[:, ::1]): Unconstrained solutions A_stack[i]^+ B_target[i] (M x K).
+        Out_mat (double[:, ::1]): Matrix to store solutions (M x K).
+        lower (double): Lower bound for all variables.
+        upper (double): Upper bound for all variables.
+
+    Returns:
+        None
+    """
+    cdef int M = B_target.shape[0]
+    cdef int K = B_target.shape[1]
+    if M <= 0 or K <= 0:
+        return
+
+    cdef int n_threads = omp.omp_get_max_threads()
+    if n_threads < 1:
+        n_threads = 1
+    cdef int r, prev_blas
+    cdef int alloc_err = 0
+    cdef int* err_ptr = &alloc_err
+    cdef bint ok
+    cdef void* ws
+    cdef double* aug
+    cdef double* b_subset
+    cdef int* map_idx
+    cdef int* F
+    cdef int* U
+    cdef int* fixed_idx
+    cdef int* flip_F
+    cdef int* flip_U
+    cdef size_t n_dbl = <size_t>K * (K + 3)
+    cdef size_t ws_bytes = n_dbl * sizeof(double) + <size_t>6 * K * sizeof(int)
+
+    prev_blas = adm_blas_begin_single_thread()
+    try:
+        with nogil, parallel(num_threads=n_threads):
+            ws = malloc(ws_bytes)
+            ok = (ws != NULL)
+            if not ok:
+                err_ptr[0] = 1
+                aug = NULL
+                b_subset = NULL
+                map_idx = NULL
+                F = NULL
+                U = NULL
+                fixed_idx = NULL
+                flip_F = NULL
+                flip_U = NULL
+            else:
+                aug = <double*>ws
+                b_subset = aug + <size_t>K * (K + 2)
+                map_idx = <int*>(aug + n_dbl)
+                F = map_idx + K
+                U = F + K
+                fixed_idx = U + K
+                flip_F = fixed_idx + K
+                flip_U = flip_F + K
+
+            for r in prange(M, schedule='static'):
+                if ok:
+                    _exact_bvls_bpp_x0_ptr(
+                        &A_stack[r, 0, 0], &B_target[r, 0], &X0[r, 0],
+                        &Out_mat[r, 0], K, aug, map_idx, F, U,
+                        fixed_idx, flip_F, flip_U, b_subset, lower, upper,
+                    )
 
             free(ws)
     finally:

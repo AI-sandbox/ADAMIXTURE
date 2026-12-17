@@ -17,6 +17,10 @@ cdef extern from "blas_helper.h" nogil:
                       const double* A, int lda,
                       const double* B, int ldb,
                       double beta, double* C, int ldc)
+    void adm_dgemm_tn(int M, int N, int K, double alpha,
+                      const double* A, int lda,
+                      const double* B, int ldb,
+                      double beta, double* C, int ldc)
     void adm_ll_fill_p4(const uint8_t* g_row,
                         const double* r0, const double* r1,
                         const double* r2, const double* r3,
@@ -481,6 +485,163 @@ cpdef Py_ssize_t count_non_missing_packed(const uint8_t[:, ::1] G, Py_ssize_t M,
             valid = 4
         total += _cnt_packed_row(&G[j4, 0], valid, N)
     return total
+
+
+cdef enum:
+    _MS_TILE = 64        # samples per tile (one cache line of a packed genotype row)
+    _MS_ROWS = 2048      # packed rows per SNP block (8192 SNPs)
+    _MS_SNPS = 8192      # = 4 * _MS_ROWS
+    _MS_GEMM_MIN = 16    # missing SNPs of a sample in a block from which a GEMM pays off
+
+
+# For a byte m = b & (b >> 1) & 0x55 of a packed genotype row: number of missing (code 3)
+# slots and their positions 0..3.
+cdef uint8_t _MS_NSLOT[256]
+cdef uint8_t _MS_SLOT[256][4]
+
+
+cdef void _ms_init_tables() noexcept:
+    cdef int m, k, n
+    for m in range(256):
+        n = 0
+        for k in range(4):
+            if (m >> (2 * k)) & 1:
+                _MS_SLOT[m][n] = <uint8_t>k
+                n += 1
+        _MS_NSLOT[m] = <uint8_t>n
+
+
+_ms_init_tables()
+
+
+cpdef void projection_missing_stats(const uint8_t[:, ::1] G, const double[:, ::1] P,
+                                    Py_ssize_t M, Py_ssize_t n0, Py_ssize_t n1,
+                                    double[:, :, ::1] A_miss, double[:, ::1] u_miss,
+                                    double[::1] c_miss):
+    """
+    Description:
+    For each sample n in [n0, n1), sums over the SNPs j where its genotype is missing
+    (code 3): A_miss[n - n0] = sum_j p_j p_j^T, u_miss[n - n0] = sum_j p_j and
+    c_miss[n - n0] = number of such SNPs. The outputs are overwritten.
+
+    Samples are processed in tiles of 64 and SNPs in blocks of 2048. Within a block
+    the missing SNPs of each sample are gathered and their outer products summed
+    with one GEMM (P_sel^T P_sel); bytes without a missing genotype are skipped.
+
+    Args:
+        G (uint8_t[:, ::1]): 2-bit packed genotypes (ceil(M / 4) x N).
+        P (double[:, ::1]): Allele frequencies (M x K).
+        M (Py_ssize_t): Number of SNPs.
+        n0 (Py_ssize_t): First sample of the block.
+        n1 (Py_ssize_t): One past the last sample of the block.
+        A_miss (double[:, :, ::1]): Output, (n1 - n0) x K x K.
+        u_miss (double[:, ::1]): Output, (n1 - n0) x K.
+        c_miss (double[::1]): Output, (n1 - n0).
+
+    Returns:
+        None
+    """
+    cdef:
+        int K = <int>P.shape[1]
+        Py_ssize_t nb = n1 - n0
+        Py_ssize_t n_tiles = (nb + _MS_TILE - 1) // _MS_TILE
+        Py_ssize_t M_bytes = (M + 3) // 4
+        Py_ssize_t n_blk = (M_bytes + _MS_ROWS - 1) // _MS_ROWS
+        Py_ssize_t tile, t0, r, rb0, rb1, j, blk
+        const double* P_ptr = &P[0, 0]
+        const double* pj
+        double* A
+        double* u
+        double* pbuf
+        int32_t* idx
+        int32_t* counts
+        void* ws
+        int t, nt, cnt, i, a, b, k, prev_blas
+        uint8_t byte, m
+        bint ok
+        int alloc_err = 0
+        int* err_ptr = &alloc_err
+        size_t ws_bytes = (<size_t>_MS_TILE * _MS_SNPS + _MS_TILE) * sizeof(int32_t) \
+                          + <size_t>_MS_SNPS * K * sizeof(double) + 64
+    if nb <= 0 or K <= 0:
+        return
+
+    prev_blas = adm_blas_begin_single_thread()
+    try:
+        with nogil, parallel():
+            ws = malloc(ws_bytes)
+            ok = (ws != NULL)
+            if not ok:
+                err_ptr[0] = 1
+                idx = NULL
+                counts = NULL
+                pbuf = NULL
+            else:
+                idx = <int32_t*>ws
+                counts = idx + <size_t>_MS_TILE * _MS_SNPS
+                pbuf = <double*>(counts + _MS_TILE)
+
+            for tile in prange(n_tiles, schedule='dynamic'):
+                if ok:
+                    t0 = n0 + tile * _MS_TILE
+                    nt = <int>(n1 - t0)
+                    if nt > _MS_TILE:
+                        nt = _MS_TILE
+                    for t in range(nt):
+                        c_miss[t0 - n0 + t] = 0.0
+                        for a in range(K):
+                            u_miss[t0 - n0 + t, a] = 0.0
+                            for b in range(K):
+                                A_miss[t0 - n0 + t, a, b] = 0.0
+                    for blk in range(n_blk):
+                        rb0 = blk * _MS_ROWS
+                        rb1 = rb0 + _MS_ROWS
+                        if rb1 > M_bytes:
+                            rb1 = M_bytes
+                        for t in range(nt):
+                            counts[t] = 0
+                        # gather the missing SNPs of each sample of the tile in this block
+                        for r in range(rb0, rb1):
+                            for t in range(nt):
+                                byte = G[r, t0 + t]
+                                m = byte & (byte >> 1) & 0x55  # low bit set for each code-3 slot
+                                if m:
+                                    cnt = counts[t]
+                                    for k in range(_MS_NSLOT[m]):
+                                        j = 4 * r + _MS_SLOT[m][k]
+                                        if j < M:
+                                            idx[t * _MS_SNPS + cnt] = <int32_t>j
+                                            cnt += 1
+                                    counts[t] = cnt
+                        # sum p_j p_j^T over them
+                        for t in range(nt):
+                            cnt = counts[t]
+                            if cnt == 0:
+                                continue
+                            A = &A_miss[t0 - n0 + t, 0, 0]
+                            u = &u_miss[t0 - n0 + t, 0]
+                            c_miss[t0 - n0 + t] += cnt
+                            if cnt < _MS_GEMM_MIN:
+                                for i in range(cnt):
+                                    pj = P_ptr + <size_t>idx[t * _MS_SNPS + i] * K
+                                    for a in range(K):
+                                        u[a] += pj[a]
+                                        for b in range(K):
+                                            A[a * K + b] += pj[a] * pj[b]
+                            else:
+                                for i in range(cnt):
+                                    pj = P_ptr + <size_t>idx[t * _MS_SNPS + i] * K
+                                    for a in range(K):
+                                        pbuf[i * K + a] = pj[a]
+                                        u[a] += pj[a]
+                                adm_dgemm_tn(K, K, cnt, 1.0, pbuf, K, pbuf, K, 1.0, A, K)
+
+            free(ws)
+    finally:
+        adm_blas_end_single_thread(prev_blas)
+    if alloc_err:
+        raise MemoryError("Out of memory allocating missing-genotype workspace")
+
 
 # Calculate RMSE between matrices
 cpdef double rmse_d(double[:,::1] Q1, double[:,::1] Q2, int N, int K) noexcept nogil:
