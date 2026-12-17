@@ -643,6 +643,103 @@ cpdef void projection_missing_stats(const uint8_t[:, ::1] G, const double[:, ::1
         raise MemoryError("Out of memory allocating missing-genotype workspace")
 
 
+cdef enum:
+    _PA_TILE = 64     # samples per tile
+    _PA_SNPS = 256    # SNPs per block (a multiple of 4: whole packed rows)
+
+
+cpdef void projection_accumulate(const uint8_t[:, ::1] G, const double[:, ::1] P, Py_ssize_t M,
+                                 double[:, ::1] B, double[::1] s, double[::1] n_missing):
+    """
+    Description:
+    One parallel pass over the packed genotypes for projection. For each sample n:
+    B[n] = 0.5 * sum_j g_jn p_j, s[n] = sum_j g_jn and n_missing[n] = number of missing
+    genotypes (code 3), which contribute nothing to B and s. The outputs are overwritten.
+
+    Samples are processed in tiles of 64 (one tile per thread at a time) and SNPs in
+    blocks of 256: the block is decoded into a small dense buffer and multiplied with
+    the block of P by one GEMM, so no full-size temporary is created.
+
+    Args:
+        G (uint8_t[:, ::1]): 2-bit packed genotypes (ceil(M / 4) x N).
+        P (double[:, ::1]): Allele frequencies (M x K).
+        M (Py_ssize_t): Number of SNPs.
+        B (double[:, ::1]): Output, N x K.
+        s (double[::1]): Output, N.
+        n_missing (double[::1]): Output, N.
+
+    Returns:
+        None
+    """
+    cdef:
+        Py_ssize_t N = G.shape[1]
+        int K = <int>P.shape[1]
+        Py_ssize_t n_tiles = (N + _PA_TILE - 1) // _PA_TILE
+        Py_ssize_t n_blk = (M + _PA_SNPS - 1) // _PA_SNPS
+        Py_ssize_t tile, t0, blk, j0, j1, r, j
+        double* gbuf
+        double* srow
+        double* mrow
+        int t, nt, nj, k, a, prev_blas
+        uint8_t byte, code
+        double v
+        int alloc_err = 0
+        int* err_ptr = &alloc_err
+    if G.shape[0] < (M + 3) // 4 or P.shape[0] < M or B.shape[0] != N or B.shape[1] != K \
+            or s.shape[0] != N or n_missing.shape[0] != N:
+        raise ValueError("projection_accumulate: inconsistent shapes")
+    if N == 0 or K == 0:
+        return
+
+    prev_blas = adm_blas_begin_single_thread()
+    try:
+        with nogil, parallel():
+            gbuf = <double*>malloc(<size_t>_PA_SNPS * _PA_TILE * sizeof(double))
+            if gbuf == NULL:
+                err_ptr[0] = 1
+            for tile in prange(n_tiles, schedule='dynamic'):
+                if gbuf != NULL:
+                    t0 = tile * _PA_TILE
+                    nt = <int>(N - t0)
+                    if nt > _PA_TILE:
+                        nt = _PA_TILE
+                    srow = &s[t0]
+                    mrow = &n_missing[t0]
+                    for t in range(nt):
+                        srow[t] = 0.0
+                        mrow[t] = 0.0
+                        for a in range(K):
+                            B[t0 + t, a] = 0.0
+                    for blk in range(n_blk):
+                        j0 = blk * _PA_SNPS
+                        j1 = j0 + _PA_SNPS
+                        if j1 > M:
+                            j1 = M
+                        nj = <int>(j1 - j0)
+                        # decode the block: gbuf[(j - j0) * nt + t] = dosage, 0 if missing
+                        for r in range(j0 >> 2, (j1 + 3) >> 2):
+                            for t in range(nt):
+                                byte = G[r, t0 + t]
+                                for k in range(4):
+                                    j = 4 * r + k
+                                    if j < j1:
+                                        code = (byte >> (2 * k)) & 3
+                                        if code == 3:
+                                            v = 0.0
+                                            mrow[t] += 1.0
+                                        else:
+                                            v = <double>code
+                                            srow[t] += v
+                                        gbuf[(j - j0) * nt + t] = v
+                        # B[tile] += 0.5 * gbuf^T P[j0:j1]
+                        adm_dgemm_tn(nt, K, nj, 0.5, gbuf, nt, &P[j0, 0], K, 1.0, &B[t0, 0], K)
+            free(gbuf)
+    finally:
+        adm_blas_end_single_thread(prev_blas)
+    if alloc_err:
+        raise MemoryError("Out of memory allocating projection workspace")
+
+
 # Calculate RMSE between matrices
 cpdef double rmse_d(double[:,::1] Q1, double[:,::1] Q2, int N, int K) noexcept nogil:
     """
