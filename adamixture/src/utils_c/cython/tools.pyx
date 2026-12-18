@@ -548,7 +548,7 @@ cpdef void projection_missing_stats(const uint8_t[:, ::1] G, const double[:, ::1
         Py_ssize_t M_bytes = (M + 3) // 4
         Py_ssize_t n_blk = (M_bytes + _MS_ROWS - 1) // _MS_ROWS
         Py_ssize_t tile, t0, r, rb0, rb1, j, blk
-        const double* P_ptr = &P[0, 0]
+        const double* P_ptr
         const double* pj
         double* A
         double* u
@@ -563,8 +563,9 @@ cpdef void projection_missing_stats(const uint8_t[:, ::1] G, const double[:, ::1
         int* err_ptr = &alloc_err
         size_t ws_bytes = (<size_t>_MS_TILE * _MS_SNPS + _MS_TILE) * sizeof(int32_t) \
                           + <size_t>_MS_SNPS * K * sizeof(double) + 64
-    if nb <= 0 or K <= 0:
+    if nb <= 0 or K <= 0 or M <= 0:
         return
+    P_ptr = &P[0, 0]
 
     prev_blas = adm_blas_begin_single_thread()
     try:
