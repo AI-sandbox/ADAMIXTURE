@@ -7,7 +7,7 @@ from .cython.br_qn import (
     restore_entries_i32,
     restore_entries_i64,
 )
-from .cython.bvls import batch_bvls_bpp, batch_nnls_bpp
+from .cython.bvls import batch_bvls_bpp, batch_bvls_bpp_per_sample, batch_cholesky_solve, batch_nnls_bpp
 from .cython.snp_reader import (
     flip_packed,
     flip_unpacked,
@@ -45,6 +45,8 @@ __all__ = [
     "alleleFrequency",
     "alleleFrequency_packed",
     "batch_bvls_bpp",
+    "batch_bvls_bpp_per_sample",
+    "batch_cholesky_solve",
     "batch_nnls_bpp",
     "count_non_missing_packed",
     "deviance_squared_sum",

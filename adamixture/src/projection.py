@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import utils
-from .utils_c import batch_bvls_bpp, tools
+from .utils_c import batch_bvls_bpp, batch_bvls_bpp_per_sample, batch_cholesky_solve, tools
 
 if TYPE_CHECKING:
     import torch
@@ -59,6 +59,131 @@ def _solve_simplex_cpu(A: np.ndarray, B: np.ndarray, N: int, K: int) -> np.ndarr
     Q_out = np.empty((N, K), dtype=np.float64)
     batch_bvls_bpp(A, B, Q_out, 0.0, 1.0)
     tools.mapQ_d(Q_out, N, K)
+    return Q_out
+
+
+# ── Missing genotypes ─────────────────────────────────────────────────────────
+#
+# A missing genotype must not enter the fit: sample n is fitted only on the SNPs
+# it has, so its covariance is A_n = sum_{j observed in n} p_j p_j^T rather than
+# the shared P^T P. A_n is built as P^T P minus the sum over the SNPs n lacks.
+
+# Samples per block of per-sample covariances: at most _MISSING_BLOCK_MAX, and few
+# enough that one block of K x K matrices fits in _MISSING_BLOCK_BYTES (two are kept).
+_MISSING_BLOCK_MAX = 4096
+_MISSING_BLOCK_BYTES = 32 << 20
+
+
+def _missing_block_size(K: int) -> int:
+    return min(_MISSING_BLOCK_MAX, max(64, _MISSING_BLOCK_BYTES // (8 * K * K)))
+
+
+def _solve_simplex_per_sample(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Exact BVLS solve of A[n] q = B[n] on [0, 1] per sample, then normalisation onto the simplex."""
+    nb, K = B.shape
+    # Unconstrained warm start A[n]^-1 B[n]: Cholesky, pseudo-inverse where A[n] is singular
+    X0 = np.empty((nb, K), dtype=np.float64)
+    failed = np.zeros(nb, dtype=np.uint8)
+    batch_cholesky_solve(A, B, X0, failed)
+    if failed.any():
+        f = failed.astype(bool)
+        X0[f] = np.einsum("nij,nj->ni", np.linalg.pinv(A[f], hermitian=True), B[f])
+    Q_out = np.empty((nb, K), dtype=np.float64)
+    batch_bvls_bpp_per_sample(A, B, X0, Q_out, 0.0, 1.0)
+    tools.mapQ_d(Q_out, nb, K)
+    return Q_out
+
+
+def _projection_residual_per_sample(Q: np.ndarray, B: np.ndarray, A: np.ndarray) -> float:
+    """_projection_residual with one covariance matrix per sample (A is N x K x K)."""
+    return float(np.sum(-2.0 * np.sum(B * Q, axis=1) + np.einsum("ni,nij,nj->n", Q, A, Q)))
+
+
+def _project_skipping_missing(
+    G: "np.ndarray | torch.Tensor",
+    P: np.ndarray,
+    B: np.ndarray,
+    s: np.ndarray,
+    M: int,
+    N: int,
+    K: int,
+    align_orientation: bool,
+) -> np.ndarray:
+    """
+    Description:
+    Solves the projection with missing genotypes left out of each sample's fit.
+    B and s must already exclude the missing entries (they contribute 0).
+    A sample with fewer observed genotypes than K is undetermined and gets Q = 1/K.
+
+    Args:
+        G (np.ndarray | torch.Tensor): 2-bit packed genotypes (ceil(M / 4) x N, uint8). A tensor,
+            possibly on a GPU, is copied to host memory one block of samples at a time.
+        P (np.ndarray): Allele frequencies (M x K).
+        B (np.ndarray): 0.5 * G^T P over observed entries (N x K).
+        s (np.ndarray): Per-sample dosage sums over observed entries (N).
+        M (int): Number of SNPs.
+        N (int): Number of samples.
+        K (int): Number of populations.
+        align_orientation (bool): Also fit against 1 - P and keep the better fit.
+
+    Returns:
+        np.ndarray: Q (N x K).
+    """
+    P = np.ascontiguousarray(P, dtype=np.float64)
+    B = np.ascontiguousarray(B, dtype=np.float64)
+    s = np.asarray(s, dtype=np.float64)
+    A_full = P.T @ P
+    P_comp = 1.0 - P
+    A_comp_full = P_comp.T @ P_comp
+
+    Q_given = np.empty((N, K), dtype=np.float64)
+    Q_comp = np.empty((N, K), dtype=np.float64) if align_orientation else None
+    rss_given = rss_comp = 0.0
+    too_few = np.zeros(N, dtype=bool)
+    min_observed = min(K, M)
+    block = max(1, min(_missing_block_size(K), N))
+    # Two reused buffers of per-sample K x K matrices: A_miss, which becomes A_n in place, and A_comp_n
+    A_buf = np.empty((block, K, K), dtype=np.float64)
+    A_comp_buf = np.empty((block, K, K), dtype=np.float64) if align_orientation else None
+    u_buf = np.empty((block, K), dtype=np.float64)
+    c_buf = np.empty(block, dtype=np.float64)
+    for n0 in range(0, N, block):
+        n1 = min(n0 + block, N)
+        nb = n1 - n0
+        A_miss, u_miss, c_miss = A_buf[:nb], u_buf[:nb], c_buf[:nb]
+        if hasattr(G, "cpu"):
+            G_blk = utils.ensure_packed(np.ascontiguousarray(G[:, n0:n1].cpu().numpy()), M)
+            tools.projection_missing_stats(G_blk, P, M, 0, nb, A_miss, u_miss, c_miss)
+        else:
+            tools.projection_missing_stats(G, P, M, n0, n1, A_miss, u_miss, c_miss)
+        too_few[n0:n1] = M - c_miss < min_observed
+
+        if align_orientation:
+            # sum over missing SNPs of (1 - p)(1 - p)^T = c 11^T - u 1^T - 1 u^T + sum p p^T
+            A_comp_n = A_comp_buf[:nb]
+            np.subtract(c_miss[:, None, None], u_miss[:, :, None], out=A_comp_n)
+            A_comp_n -= u_miss[:, None, :]
+            A_comp_n += A_miss
+            np.subtract(A_comp_full[None, :, :], A_comp_n, out=A_comp_n)
+
+        A_n = A_miss
+        np.subtract(A_full[None, :, :], A_miss, out=A_n)
+        Q_given[n0:n1] = _solve_simplex_per_sample(A_n, B[n0:n1])
+        rss_given += _projection_residual_per_sample(Q_given[n0:n1], B[n0:n1], A_n)
+
+        if align_orientation:
+            B_comp = np.ascontiguousarray(0.5 * s[n0:n1, None] - B[n0:n1])
+            Q_comp[n0:n1] = _solve_simplex_per_sample(A_comp_n, B_comp)
+            rss_comp += _projection_residual_per_sample(Q_comp[n0:n1], B_comp, A_comp_n)
+
+    Q_out = Q_given
+    if align_orientation and rss_comp < rss_given:
+        log.info("    P orientation: genotype encoding matches 1 - P; projecting against 1 - P.")
+        Q_out = Q_comp
+    if too_few.any():
+        log.warning(f"    {int(too_few.sum())} sample(s) have fewer than {min_observed} observed genotypes; "
+                    "their Q is set to 1/K.")
+        Q_out[too_few] = 1.0 / K
     return Q_out
 
 
@@ -119,6 +244,7 @@ def optimize_projection_cpu(
     s = np.zeros(N, dtype=np.float64)
     actual_chunk = min(chunk_size, M)
     chunk_buf = np.empty((actual_chunk, N), dtype=np.float32)
+    any_missing = False
 
     for start in range(0, M, chunk_size):
         end = min(start + chunk_size, M)
@@ -127,23 +253,28 @@ def optimize_projection_cpu(
         buf = chunk_buf[:n_chunk]
         np.copyto(buf, g_slice)
 
-        # Impute missing genotypes (value 3) to 0.0
+        # Missing genotypes (value 3) contribute nothing to B and s
         missing = (g_slice == 3)
         if np.any(missing):
             buf[missing] = 0.0
+            any_missing = True
 
         B += 0.5 * (buf.T @ P[start:end])
         s += buf.sum(axis=0, dtype=np.float64)
 
     B = np.ascontiguousarray(B, dtype=np.float64)
 
-    # 3. Exact BVLS solve on simplex, for P as given
-    Q_out = _solve_simplex_cpu(A_cov_P, B, N, K)
+    if any_missing:
+        # 3'. Missing genotypes: fit each sample on its observed SNPs only
+        Q_out = _project_skipping_missing(G, P, B, s, M, N, K, align_orientation)
+    else:
+        # 3. Exact BVLS solve on simplex, for P as given
+        Q_out = _solve_simplex_cpu(A_cov_P, B, N, K)
 
     # 4. The genotype encoding is only defined up to a global complement (see
     #    _projection_residual). Also fit against 1 - P, using 0.5 G^T (1 - P) =
     #    0.5 s - B, and keep whichever orientation explains G better.
-    if align_orientation:
+    if align_orientation and not any_missing:
         P_comp = 1.0 - P
         A_comp = np.ascontiguousarray(P_comp.T @ P_comp, dtype=np.float64)
         B_comp = np.ascontiguousarray(0.5 * s[:, None] - B, dtype=np.float64)
@@ -241,6 +372,7 @@ def optimize_projection_gpu(
     B = torch.zeros((N, K), dtype=torch.float32, device=device)
     s = torch.zeros((N,), dtype=torch.float32, device=device)
     unpacker = utils.get_unpacker(device, threads_per_block)
+    any_missing = False
 
     n_batches = int(np.ceil(M / chunk_size))
     for w in range(n_batches):
@@ -251,19 +383,30 @@ def optimize_projection_gpu(
         g_unpacked = unpacker(G, start, n_active, M)
         buf = g_unpacked.to(dtype=torch.float32)
 
-        # Impute missing genotypes (value 3) to 0.0
+        # Missing genotypes (value 3) contribute nothing to B and s
         missing = (g_unpacked == 3)
         if missing.any():
             buf[missing] = 0.0
+            any_missing = True
 
         B += 0.5 * torch.matmul(buf.t(), P_work[start:end])
         s += buf.sum(dim=0)
 
-    # 3. Exact BVLS solve on target device, for P as given
-    Q_out = _solve(A_cov_P, B)
+    if any_missing:
+        # 3'. Missing genotypes: fit each sample on its observed SNPs only. The
+        #     per-sample covariances are solved on CPU (the device BVLS kernels
+        #     take one shared covariance matrix).
+        log.info("    Missing genotypes found: solving each sample on its observed SNPs (on CPU).")
+        Q_np = _project_skipping_missing(
+            G, P.detach().cpu().double().numpy(), B.cpu().double().numpy(),
+            s.cpu().double().numpy(), M, N, K, align_orientation)
+        Q_out = torch.from_numpy(Q_np).to(device=device, dtype=dtype)
+    else:
+        # 3. Exact BVLS solve on target device, for P as given
+        Q_out = _solve(A_cov_P, B)
 
     # 4. Orientation: also fit against 1 - P (see _projection_residual) and keep the better fit
-    if align_orientation:
+    if align_orientation and not any_missing:
         P_comp = 1.0 - P_work
         A_comp = torch.matmul(P_comp.t(), P_comp).to(dtype=dtype).contiguous()
         B_comp = 0.5 * s[:, None] - B
