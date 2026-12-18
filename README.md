@@ -217,7 +217,7 @@ Key arguments:
 
 | Argument &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
 |---|---|---|
-| `--algorithm` | `brqn` | Solver: SQP + ZAL quasi-Newton (`brqn`, default), SQP + adaptive slow-mode jumps (`sqpjump`, experimental; faster on GPUs), or Adam-EM (`adamem`). |
+| `--algorithm` | `brqn` | Solver: SQP + ZAL quasi-Newton (`brqn`, default), SQP + adaptive slow-mode jumps (`sqpjump`, experimental; faster on GPUs), SQP + adaptive momentum (`sqpmom`, experimental; about 2x faster on GPUs), or Adam-EM (`adamem`). |
 | `--init` | `svd` | Initialization: SVD+ALS (`svd`) or random EM priming (`random`). |
 | `--tol` | `0.1` | BR-QN convergence tolerance on the log-likelihood change. Adam-EM uses `--tol_adam` (default `0.1`). |
 | `--max_iter` | `10000` | Maximum solver iterations (BR-QN or Adam-EM). |
@@ -248,6 +248,7 @@ For one default BR-QN fit (**N** = individuals, **M** = SNPs, **K** = population
 
 - **`brqn`** *(default)*: SQP block relaxation with ZAL quasi-Newton acceleration; fast and reliable across CPU and GPU.
 - **`sqpjump`** *(experimental)*: SQP block relaxation with adaptive slow-mode jumps; typically requires one log-likelihood evaluation per iteration and is faster than `brqn` on GPUs.
+- **`sqpmom`** *(experimental)*: SQP block relaxation with adaptive momentum: one SQP sweep per iteration (half the passes of `brqn`) from a momentum look-ahead, restarted whenever it fails to raise the log-likelihood. It stops at a tighter log-likelihood change (`--tol` × 0.3). In our benchmarks it was about 2x faster than `brqn` on GPUs and 1.4x faster on CPUs, at equal or higher log-likelihood.
 - **`adamem`**: Adam-EM first-order optimizer from the original [paper](https://doi.org/10.1093/bioinformatics/btag236), kept for reproducibility (see [Troubleshooting and Tips](docs/troubleshooting.md) for tuning options).
 
 

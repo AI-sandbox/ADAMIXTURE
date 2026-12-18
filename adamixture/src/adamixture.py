@@ -66,7 +66,7 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
 
     if original and init_original == 'random':
         if device_obj.type != 'cpu':
-            algorithm = solver if solver in ('brqn', 'sqpjump') else 'brqn'
+            algorithm = solver if solver in ('brqn', 'sqpjump', 'sqpmom') else 'brqn'
             G = utils.manage_gpu_memory(
                 G,
                 device_obj,
@@ -90,7 +90,7 @@ def setup(G: Any, N: int, M: int, K_max: int, seed: int, power: int,
         else:
             U, S, V = None, None, None
     else:
-        algorithm = (solver if solver in ('brqn', 'sqpjump') else 'brqn') if original else 'adamem'
+        algorithm = (solver if solver in ('brqn', 'sqpjump', 'sqpmom') else 'brqn') if original else 'adamem'
         G = utils.manage_gpu_memory(G, device_obj, M, N, K_max, chunk_size, algorithm, q_hist)
 
         f = utils.calculate_frequencies_gpu(G, M, chunk_size, device_obj, threads_per_block)
@@ -364,8 +364,8 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
             outer run and reused by CV folds. If None, derived from K.
         beta_als (float): Momentum extrapolation factor for ALS.
         als_starts (int): ALS starts on the shared SVD; the best one is kept.
-        solver (str): Accelerator for the original algorithm: "brqn" (ZAL quasi-Newton) or
-            "sqpjump" (adaptive slow-mode jumps).
+        solver (str): Accelerator for the original algorithm: "brqn" (ZAL quasi-Newton),
+            "sqpjump" (adaptive slow-mode jumps) or "sqpmom" (single sweep + adaptive momentum).
 
     Returns:
         tuple: (P, Q) — numpy arrays on CPU, GPU tensors on CUDA/MPS.
@@ -400,6 +400,10 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
             from ..model.sqp_jump import optimize_jump
             log.info("    SQP + slow-mode jumps running on CPU...\n")
             P, Q = optimize_jump(G, P, Q, max_iter, K, M, N, rtol, patience, q_block=q_block)
+        elif original and solver == "sqpmom":
+            from ..model.sqp_mom import optimize_mom
+            log.info("    SQP + adaptive momentum running on CPU...\n")
+            P, Q = optimize_mom(G, P, Q, max_iter, K, M, N, rtol, patience, q_block=q_block)
         elif original:
             log.info("    SQP + ZAL QN running on CPU...\n")
             P, Q = optimize_original(G, P, Q, max_iter, K, M, N, rtol, Q_hist, patience,
@@ -415,6 +419,11 @@ def train_k(G: "torch.Tensor | np.ndarray", N: int, M: int, K: int, U_max: "np.n
             log.info(f"    SQP + slow-mode jumps running on GPU ({device_obj})...\n")
             P, Q = optimize_jump_gpu(G, P, Q, max_iter, K, M, N, rtol, patience,
                                      dev_target, chunk_size, threads_per_block)
+        elif original and solver == "sqpmom":
+            from ..model.sqp_mom_gpu import optimize_mom_gpu
+            log.info(f"    SQP + adaptive momentum running on GPU ({device_obj})...\n")
+            P, Q = optimize_mom_gpu(G, P, Q, max_iter, K, M, N, rtol, patience,
+                                    dev_target, chunk_size, threads_per_block)
         elif original:
             from ..model.br_qn_gpu import optimize_original_gpu
             log.info(f"    SQP + ZAL QN running on GPU ({device_obj})...\n")
