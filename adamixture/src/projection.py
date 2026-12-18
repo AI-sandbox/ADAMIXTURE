@@ -205,13 +205,14 @@ def optimize_projection_cpu(
     chunked Alternating Least Squares (ALS) with exact bounded variable
     least squares (BVLS) via Block Principal Pivoting on CPU.
 
-    Evaluates the target covariance in a single memory-efficient streaming pass
-    over genotype chunks (uint8), followed by a closed-form BVLS solve.
+    Evaluates the target covariance in a single parallel pass over the packed
+    genotypes, followed by a closed-form BVLS solve.
 
     Args:
         G (np.ndarray): Genotype matrix (M x N, uint8).
         P (np.ndarray): Fixed allele-frequency matrix (M x K).
-        chunk_size (int): SNP batch size for streaming accumulation (required).
+        chunk_size (int): Not used on CPU (the pass over the genotypes is tiled
+            internally); kept so both devices take the same arguments.
         Q (np.ndarray | None): Optional initial ancestry matrix (N x K). Updated in-place if provided.
         K (int | None): Number of ancestral populations (inferred if None).
         M (int | None): Number of SNPs (inferred if None).
@@ -234,35 +235,19 @@ def optimize_projection_cpu(
     if K is None:
         K = P.shape[1]
 
-    G = utils.ensure_packed(G, M)
+    G = np.ascontiguousarray(utils.ensure_packed(G, M))
     # 1. Covariance matrix A = P^T P (K x K)
     A_cov_P = np.ascontiguousarray(P.T @ P, dtype=np.float64)
 
     # 2. Accumulate target B = 0.5 * G^T P and per-sample dosage sums s = G^T 1
-    #    in streaming chunks of SNPs.
-    B = np.zeros((N, K), dtype=np.float64)
-    s = np.zeros(N, dtype=np.float64)
-    actual_chunk = min(chunk_size, M)
-    chunk_buf = np.empty((actual_chunk, N), dtype=np.float32)
-    any_missing = False
-
-    for start in range(0, M, chunk_size):
-        end = min(start + chunk_size, M)
-        n_chunk = end - start
-        g_slice = tools.unpack_block(G, start, end)
-        buf = chunk_buf[:n_chunk]
-        np.copyto(buf, g_slice)
-
-        # Missing genotypes (value 3) contribute nothing to B and s
-        missing = (g_slice == 3)
-        if np.any(missing):
-            buf[missing] = 0.0
-            any_missing = True
-
-        B += 0.5 * (buf.T @ P[start:end])
-        s += buf.sum(axis=0, dtype=np.float64)
-
-    B = np.ascontiguousarray(B, dtype=np.float64)
+    #    in one parallel pass over the packed genotypes. Missing genotypes (value 3)
+    #    contribute nothing to B and s.
+    P = np.ascontiguousarray(P, dtype=np.float64)
+    B = np.empty((N, K), dtype=np.float64)
+    s = np.empty(N, dtype=np.float64)
+    n_missing = np.empty(N, dtype=np.float64)
+    tools.projection_accumulate(G, P, M, B, s, n_missing)
+    any_missing = bool(n_missing.any())
 
     if any_missing:
         # 3'. Missing genotypes: fit each sample on its observed SNPs only
