@@ -785,7 +785,7 @@ def get_free_gpu_memory(device: Any) -> float:
 # Bounded float64 temporaries of the GPU ZAL-QN Gram / step slices
 # (mirrors ZAL_SLICE_BYTES in adamixture/model/br_qn_gpu.py).
 ZAL_SLICE_BYTES = 48 << 20
-# Upper bound of the tiled cuBLAS scratch used by the K > 16 fused grad/Hess path
+# Upper bound of the tiled cuBLAS scratch used by the generic fused grad/Hess path
 # (fused_kernel.cu: ~64-130 MB for any K).
 GEMM_SCRATCH_BYTES = 160 << 20
 
@@ -795,9 +795,14 @@ def zal_history_bytes(dim: int, q_hist: int) -> int:
     return 2 * dim * q_hist * 4 + ZAL_SLICE_BYTES
 
 
+# Largest K of the specialized P grad/Hess kernel (FK_MAX_K_P in fused_kernel.cu; the Q kernel's
+# limit, FK_MAX_K_Q, is higher), so larger K run at least one pass on the cuBLAS path.
+FUSED_SPECIALIZED_MAX_K = 19
+
+
 def gemm_scratch_bytes(K: int) -> int:
-    """Scratch VRAM of the K > 16 cuBLAS grad/Hess path (0 for the K <= 16 kernels)."""
-    return GEMM_SCRATCH_BYTES if K > 16 else 0
+    """Scratch VRAM of the generic cuBLAS grad/Hess path (0 when both passes use specialized kernels)."""
+    return GEMM_SCRATCH_BYTES if K > FUSED_SPECIALIZED_MAX_K else 0
 
 
 def manage_gpu_memory(
